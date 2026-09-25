@@ -1,0 +1,33 @@
+{
+    "name": "dreamfactory/df-semantic",
+    "description": "Semantic catalog for DreamFactory: glossary terms, metrics and verified queries that give AI agents the business meaning of a database API.",
+    "keywords": ["dreamfactory", "semantic", "catalog", "glossary", "metrics", "mcp", "ai"],
+    "homepage": "https://www.dreamfactory.com/",
+    "license": "proprietary",
+    "authors": [{ "name": "DreamFactory Team", "email": "code@dreamfactory.com" }],
+    "support": {
+        "email": "dspsupport@dreamfactory.com",
+        "source": "https://github.com/dreamfactorysoftware/df-semantic",
+        "issues": "https://github.com/dreamfactorysoftware/df-semantic/issues"
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "require": {
+        "php": "^8.2",
+        "dreamfactory/df-core": "~1.0",
+        "dreamfactory/df-database": "~1.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^10.0"
+    },
+    "autoload": {
+        "psr-4": { "DreamFactory\\Core\\Semantic\\": "src/" }
+    },
+    "autoload-dev": {
+        "psr-4": { "DreamFactory\\Core\\Semantic\\Tests\\": "tests/" }
+    },
+    "extra": {
+        "branch-alias": { "dev-develop": "0.1.x-dev" },
+        "laravel": { "providers": ["DreamFactory\\Core\\Semantic\\ServiceProvider"] }
+    }
+}
