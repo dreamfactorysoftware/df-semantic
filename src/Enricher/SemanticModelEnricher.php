@@ -1,0 +1,317 @@
+<?php
+
+namespace DreamFactory\Core\Semantic\Enricher;
+
+use DreamFactory\Core\Contracts\DataModelEnricherInterface;
+use DreamFactory\Core\Enums\VerbsMask;
+use DreamFactory\Core\Semantic\Definition;
+use DreamFactory\Core\Semantic\Models\SemanticEntry;
+use DreamFactory\Core\Services\BaseRestService;
+
+/**
+ * Adds a service's APPROVED catalog entries to its condensed data model (the
+ * model MCP get_data_model serves), under `semantics`, and annotates columns
+ * with the meaning of mapped values.
+ *
+ * The block is what an agent reads, so it is kept flat and short: one object
+ * per glossary term with the mapping inlined, warnings as plain sentences
+ * ahead of the metrics, and no null keys. Tool-style details (prefixed vs
+ * merged names, the service argument) are the MCP daemon's job: it rewrites
+ * `run_with` for the endpoint it serves.
+ *
+ * Scoping: the model reaching an enricher lists only tables the caller can
+ * read, so an entry is included only when every table it references is in the
+ * model, and every column it names is still there (a stale entry is left out
+ * rather than misleading the agent). Visibility is computed from the model it
+ * receives, so columns an earlier enricher removed (df-schema-contracts runs
+ * first) count as gone. Tables a query reaches through `related` are
+ * references too. An entry that references no table at all (a note without
+ * applies_to, a term without maps_to) reaches only callers that can read
+ * every table of the service, unless an admin marked it service_wide.
+ */
+class SemanticModelEnricher implements DataModelEnricherInterface
+{
+    public const GUIDANCE = 'Approved business definitions for this data. Follow them instead of guessing: read business terms '
+        . 'and coded values from the glossary, heed the warnings, and when a question matches a metric or verified query '
+        . 'run it with its run_with tool and arguments, filling {param} placeholders with the caller\'s values (quote '
+        . 'strings and dates unless the filter already quotes them). Tables under other_tables have no definitions '
+        . 'here but do exist: call get_data_model (pass tables) before answering about them. If a question uses a term '
+        . 'not defined here, say which interpretation you took.';
+
+    /** Uncovered table names listed in the block before the list is cut with a count. */
+    public const OTHER_TABLES_MAX = 60;
+
+    /** df-core runs enrichers by priority, lowest first; after shaping ones such as contracts (-100). */
+    public function priority(): int
+    {
+        return 0;
+    }
+
+    public function enrich(array $model, BaseRestService $service): array
+    {
+        $entries = SemanticEntry::where('service_id', $service->getServiceId())
+            ->where('status', 'approved')
+            ->orderBy('kind')->orderBy('name')
+            ->get()
+            ->map(static fn (SemanticEntry $e) => [
+                'kind' => $e->kind, 'name' => $e->name, 'description' => $e->description, 'definition' => $e->definition ?? [],
+            ])->all();
+
+        if ($entries === []) {
+            return $model;
+        }
+
+        return self::apply($model, $entries, $service->getName(), self::readsEveryTable($service), self::relatedResolver($service));
+    }
+
+    /** Whether the current session can GET every table of the service (as GET _table lists them). */
+    public static function readsEveryTable(BaseRestService $service): bool
+    {
+        if (\DreamFactory\Core\Utility\Session::isSysAdmin()) {
+            return true;
+        }
+        if (!method_exists($service, 'getTableNames')) {
+            return false;
+        }
+        try {
+            foreach ($service->getTableNames() as $t) {
+                $name = is_object($t) ? $t->name : (string) $t;
+                if (!(VerbsMask::GET_MASK & (int) $service->getPermissions('_table/' . $name))) {
+                    return false;
+                }
+            }
+        } catch (\Throwable $e) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Relationship name => the tables it reaches (ref_table, junction_table),
+     * from the service schema. An unknown name resolves to itself, which is
+     * not a table in the model, so the entry is left out.
+     */
+    public static function relatedResolver(object $service): callable
+    {
+        $cache = [];
+
+        return static function (string $table, string $relationship) use ($service, &$cache): array {
+            if (!array_key_exists($table, $cache)) {
+                $cache[$table] = [];
+                try {
+                    $schema = method_exists($service, 'getTableSchema') ? $service->getTableSchema($table) : null;
+                    foreach ($schema ? $schema->getRelations(true) : [] as $rel) {
+                        $r = is_object($rel) && method_exists($rel, 'toArray') ? $rel->toArray() : (array) $rel;
+                        $cache[$table][(string) ($r['name'] ?? '')] = array_values(array_filter([$r['ref_table'] ?? null, $r['junction_table'] ?? null], static fn ($t) => is_string($t) && $t !== ''));
+                    }
+                } catch (\Throwable $e) {
+                    $cache[$table] = [];
+                }
+            }
+            if ($relationship === '*') {
+                return array_values(array_unique(array_merge([], ...array_values($cache[$table]))));
+            }
+
+            return $cache[$table][$relationship] ?? [$relationship];
+        };
+    }
+
+    /**
+     * Pure form of enrich(), for tests.
+     *
+     * @param array<string, mixed>              $model
+     * @param array<int, array<string, mixed>>  $entries approved entries: kind, name, description, definition
+     * @param bool                              $readsEveryTable whether the caller can read every table of the
+     *                                          service (entries without a table reference need it, unless service_wide)
+     * @param callable|null                     $relatedTables see Definition::references
+     * @return array<string, mixed>
+     */
+    public static function apply(array $model, array $entries, string $serviceName, bool $readsEveryTable = false, ?callable $relatedTables = null): array
+    {
+        if ($entries === []) {
+            return $model;
+        }
+        $tables = $model['tables'] ?? [];
+        $columnsOf = static function (string $table) use ($tables): ?array {
+            if (!isset($tables[$table])) {
+                return null;
+            }
+
+            return array_map(static fn ($c) => (string) ($c['name'] ?? ''), $tables[$table]['columns'] ?? []);
+        };
+
+        $sections = ['warnings' => [], 'glossary' => [], 'metrics' => [], 'verified_queries' => [], 'notes' => []];
+        $omitted = 0;
+        $covered = [];
+        foreach ($entries as $e) {
+            // One malformed stored entry must never cost the agent the whole block.
+            try {
+                $kind = (string) $e['kind'];
+                $def = is_array($e['definition'] ?? null) ? $e['definition'] : [];
+                $refs = Definition::references($kind, $def, $relatedTables);
+                $hidden = array_diff(array_keys($refs), array_keys($tables));
+                if ($hidden !== [] || \DreamFactory\Core\Semantic\SchemaCheck::issues($refs, $columnsOf) !== []) {
+                    $omitted++;
+                    continue;
+                }
+                if ($refs === [] && empty($def['service_wide']) && !$readsEveryTable) {
+                    $omitted++;
+                    continue;
+                }
+                $built = self::build($e, $kind, $def, $serviceName);
+            } catch (\Throwable $ex) {
+                $omitted++;
+                continue;
+            }
+            if ($built === null) {
+                $omitted++;
+                continue;
+            }
+            foreach (array_keys($refs) as $t) {
+                $covered[$t] = true;
+            }
+            $sections[$built[0]][] = $built[1];
+            if ($kind === 'term') {
+                $map = is_array($def['maps_to'] ?? null) ? $def['maps_to'] : [];
+                if (isset($map['field']) && array_key_exists('value', $map)) {
+                    $model['tables'] = self::annotateValue($model['tables'], $map['table'], $map['field'], $map['value'], (string) $e['name']);
+                }
+            }
+        }
+
+        if (array_merge(...array_values($sections)) === []) {
+            return $model;
+        }
+        // Tables the catalog says nothing about, so the agent knows they exist and
+        // where to look, instead of concluding from the block that the data is absent.
+        $other = array_values(array_filter(array_keys($tables), static fn ($t) => !isset($covered[(string) $t])));
+        if (count($other) > self::OTHER_TABLES_MAX) {
+            $rest = count($other) - self::OTHER_TABLES_MAX;
+            $other = array_merge(array_slice($other, 0, self::OTHER_TABLES_MAX), ["… $rest more"]);
+        }
+        $model['semantics'] = self::compact([
+            'guidance' => self::GUIDANCE,
+            'warnings' => $sections['warnings'] ?: null,
+            'glossary' => $sections['glossary'] ?: null,
+            'metrics' => $sections['metrics'] ?: null,
+            'verified_queries' => $sections['verified_queries'] ?: null,
+            'notes' => $sections['notes'] ?: null,
+            'other_tables' => $other ?: null,
+        ]);
+        if ($omitted > 0) {
+            // Count only: names of out-of-scope entries could leak what other tables hold.
+            $model['semantics']['omitted'] = $omitted;
+        }
+
+        return $model;
+    }
+
+    /**
+     * The block section and item for one in-scope entry, or null when the
+     * stored definition is unusable.
+     *
+     * @return array{0: string, 1: mixed}|null
+     */
+    private static function build(array $e, string $kind, array $def, string $serviceName): ?array
+    {
+        $name = (string) $e['name'];
+        $description = is_string($e['description'] ?? null) ? $e['description'] : null;
+        switch ($kind) {
+            case 'term':
+                $map = is_array($def['maps_to'] ?? null) ? $def['maps_to'] : [];
+                return ['glossary', self::compact([
+                    'term' => $name,
+                    'meaning' => $def['meaning'] ?? null,
+                    'synonyms' => $def['synonyms'] ?? null,
+                    'table' => $map['table'] ?? null,
+                    'field' => $map['field'] ?? null,
+                    'value' => array_key_exists('value', $map) ? $map['value'] : null,
+                    'filter' => $map['filter'] ?? null,
+                ])];
+            case 'metric':
+                if (!is_string($def['table'] ?? null) || !is_array($def['aggregates'] ?? null)) {
+                    return null;
+                }
+                return ['metrics', self::compact([
+                    'name' => $name,
+                    'description' => $description,
+                    'unit' => $def['unit'] ?? null,
+                    'examples' => $def['examples'] ?? null,
+                    'params' => $def['params'] ?? null,
+                    'run_with' => [
+                        'tool' => 'aggregate_data',
+                        'service' => $serviceName,
+                        'arguments' => self::compact([
+                            'table_name' => $def['table'],
+                            'aggregates' => $def['aggregates'],
+                            'filter' => $def['filter'] ?? null,
+                            'group_by' => $def['group_by'] ?? null,
+                        ]),
+                    ],
+                ])];
+            case 'query':
+                if (!is_string($def['table'] ?? null)) {
+                    return null;
+                }
+                return ['verified_queries', self::compact([
+                    'name' => $name,
+                    'question' => $def['question'] ?? null,
+                    'description' => $description,
+                    'examples' => $def['examples'] ?? null,
+                    'params' => $def['params'] ?? null,
+                    'run_with' => [
+                        'tool' => 'get_table_data',
+                        'service' => $serviceName,
+                        'arguments' => self::compact([
+                            'table_name' => $def['table'],
+                            'fields' => $def['fields'] ?? null,
+                            'filter' => $def['filter'] ?? null,
+                            'order' => $def['order'] ?? null,
+                            'limit' => $def['limit'] ?? null,
+                            'related' => $def['related'] ?? null,
+                        ]),
+                    ],
+                ])];
+            case 'note':
+                return [($def['severity'] ?? 'warning') === 'info' ? 'notes' : 'warnings', self::noteLine($name, $def)];
+        }
+
+        return null;
+    }
+
+    /** "name (tables it is about): text" — a sentence the agent can act on without parsing. */
+    private static function noteLine(string $name, array $def): string
+    {
+        $about = [];
+        foreach ($def['applies_to'] ?? [] as $t) {
+            if (is_array($t) && isset($t['table'])) {
+                $about[] = isset($t['field']) ? "{$t['table']}.{$t['field']}" : $t['table'];
+            }
+        }
+        $scope = $about !== [] ? ' (' . implode(', ', array_unique($about)) . ')' : '';
+
+        return "$name$scope: " . (is_string($def['text'] ?? null) ? $def['text'] : '');
+    }
+
+    /** Drop null keys so the block stays small. */
+    private static function compact(array $a): array
+    {
+        return array_filter($a, static fn ($v) => $v !== null);
+    }
+
+    /** @param array<string, array<string, mixed>> $tables */
+    private static function annotateValue(array $tables, string $table, string $field, mixed $value, string $term): array
+    {
+        if ($value !== null && !is_scalar($value)) {
+            return $tables; // stored before maps_to.value was validated; nothing sensible to key it by
+        }
+        foreach ($tables[$table]['columns'] ?? [] as $i => $col) {
+            if (($col['name'] ?? null) === $field) {
+                $tables[$table]['columns'][$i]['value_meanings'][(string) (is_bool($value) ? var_export($value, true) : $value)] = $term;
+            }
+        }
+
+        return $tables;
+    }
+}

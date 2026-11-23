@@ -7,15 +7,17 @@
     "authors": [{ "name": "DreamFactory Team", "email": "code@dreamfactory.com" }],
     "support": {
         "email": "dspsupport@dreamfactory.com",
-        "source": "https://github.com/dreamfactorysoftware/df-semantic",
-        "issues": "https://github.com/dreamfactorysoftware/df-semantic/issues"
+        "source": "https://github.com/dreamfactorysoftware/df-semantics",
+        "issues": "https://github.com/dreamfactorysoftware/df-semantics/issues"
     },
-    "minimum-stability": "dev",
     "prefer-stable": true,
     "require": {
         "php": "^8.2",
         "dreamfactory/df-core": "~1.0",
         "dreamfactory/df-database": "~1.0"
+    },
+    "suggest": {
+        "dreamfactory/df-ai": "Draft catalog entries with an LLM (POST system/semantic/{service}/_draft) through an AI Connection, under its rate limits, budgets and usage log."
     },
     "require-dev": {
         "phpunit/phpunit": "^10.0"
