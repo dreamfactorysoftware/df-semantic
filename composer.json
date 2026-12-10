@@ -7,8 +7,8 @@
     "authors": [{ "name": "DreamFactory Team", "email": "code@dreamfactory.com" }],
     "support": {
         "email": "dspsupport@dreamfactory.com",
-        "source": "https://github.com/dreamfactorysoftware/df-semantics",
-        "issues": "https://github.com/dreamfactorysoftware/df-semantics/issues"
+        "source": "https://github.com/dreamfactorysoftware/df-semantic",
+        "issues": "https://github.com/dreamfactorysoftware/df-semantic/issues"
     },
     "prefer-stable": true,
     "require": {
