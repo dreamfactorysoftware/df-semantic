@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Run from the DreamFactory app root, with the package installed there and the
+  app autoloader passed as the bootstrap on the command line (a symlinked dev
+  install resolves relative paths from its real location):
+    cd /opt/dreamfactory
+    php phpunit.phar (bootstrap) vendor/autoload.php (config) vendor/dreamfactory/df-semantic/phpunit.xml
+  Unit tests are pure PHP: no database, no HTTP. tests/Integration/semantic-itest.sh
+  exercises the REST API and the data model end to end.
+-->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         colors="true"
+         cacheDirectory=".phpunit.cache">
+    <testsuites>
+        <testsuite name="Unit">
+            <directory>tests/Unit</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>
