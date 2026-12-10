@@ -16,6 +16,7 @@ use DreamFactory\Core\Semantic\DryRun;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
 use DreamFactory\Core\Semantic\InvalidDefinition;
 use DreamFactory\Core\Semantic\Models\SemanticEntry;
+use DreamFactory\Core\Semantic\RateLimitGuard;
 use DreamFactory\Core\Semantic\SchemaCheck;
 use DreamFactory\Core\Semantic\Seeder;
 use DreamFactory\Core\Utility\Session;
@@ -665,7 +666,7 @@ class SemanticResource extends BaseRestResource
     /**
      * One drafting completion through df-ai's own guards, as POST {ai}/chat
      * applies them: the connection's rate limit and hard-stop budgets first
-     * (their 429s reach the caller unchanged), then the call, logged to the
+     * (both refuse with HTTP 429; see RateLimitGuard), then the call, logged to the
      * usage log (cost, tokens, latency) and the opt-in prompt log, with audit
      * and budget alerts afterwards. Each guard is skipped only when df-ai does
      * not ship it.
@@ -678,9 +679,7 @@ class SemanticResource extends BaseRestResource
         $sid = (int) $ai->getServiceId();
         $providerName = method_exists($provider, 'getProviderName') ? (string) $provider->getProviderName() : '';
         $ns = 'DreamFactory\\Core\\AI\\';
-        if (class_exists($ns . 'Services\\RateLimiter')) {
-            ($ns . 'Services\\RateLimiter')::check($sid, $providerName);
-        }
+        RateLimitGuard::apply($ns . 'Services\\RateLimiter', $sid, $providerName);
         if (class_exists($ns . 'Services\\BudgetEnforcer')) {
             ($ns . 'Services\\BudgetEnforcer')::enforce($sid);
         }
