@@ -64,30 +64,41 @@ final class Seeder
      *   named after the column (its label when it has one) that maps to the column.
      * - A column with only a label becomes a term whose meaning names the column,
      *   so the agent can resolve the human word to the stored name.
-     * - Names are unique within the result; a clash gets the table appended.
+     * - Names are unique within the result and against $existing; a clash gets the
+     *   table appended.
+     * - A table or column that an entry of $existing already describes (a term
+     *   mapped to it as a whole, under any name) yields no candidate and is
+     *   counted in $skipped.
      *
      * Each candidate is {kind, name, description, definition} where description
      * records where it came from, and definition.synonyms carries the raw names.
      *
      * @param array<int, array<string, mixed>> $tables
+     * @param array<int, array{name: string, definition: ?array<string, mixed>}> $existing terms already in the catalog
      * @return array<int, array<string, mixed>>
      */
-    public static function candidates(array $tables): array
+    public static function candidates(array $tables, array $existing = [], ?int &$skipped = null): array
     {
         $out = [];
-        $taken = [];
-        $claim = static function (string $name, string $table) use (&$taken): string {
-            $name = self::clip($name);
-            $key = strtolower($name);
-            if (isset($taken[$key])) {
-                $name = self::clip("$name ($table)");
-                $key = strtolower($name);
-                for ($i = 2; isset($taken[$key]); $i++) {
-                    $name = self::clip("$name $i");
-                    $key = strtolower($name);
-                }
+        $taken = $described = [];
+        $skipped = 0;
+        foreach ($existing as $e) {
+            $taken[mb_strtolower((string) $e['name'])] = true;
+            $map = $e['definition']['maps_to'] ?? null;
+            if (is_array($map) && isset($map['table']) && !array_key_exists('value', $map) && !isset($map['filter'])) {
+                $described[$map['table'] . "\0" . ($map['field'] ?? '')] = true;
             }
-            $taken[$key] = true;
+        }
+        $claim = static function (string $name, string $table) use (&$taken): string {
+            $base = $name;
+            $name = self::clip($base);
+            $scoped = '(' . self::clip($table, 60) . ')';
+            for ($i = 1; isset($taken[mb_strtolower($name)]); $i++) {
+                // The suffix goes on after the cut, so every try gives another name.
+                $suffix = ' ' . $scoped . ($i > 1 ? " $i" : '');
+                $name = self::clip($base, 128 - mb_strlen($suffix)) . $suffix;
+            }
+            $taken[mb_strtolower($name)] = true;
 
             return $name;
         };
@@ -99,7 +110,9 @@ final class Seeder
             }
             $label = self::clean($t['label'] ?? null);
             $desc = self::clean($t['description'] ?? null);
-            if ($desc !== '') {
+            if ($desc !== '' && isset($described["$table\0"])) {
+                $skipped++;
+            } elseif ($desc !== '') {
                 $name = $label !== '' ? $label : self::humanize($table);
                 $syn = array_values(array_unique(array_filter([$table, $label], static fn ($s) => $s !== '' && strcasecmp($s, $name) !== 0)));
                 $out[] = [
@@ -123,6 +136,10 @@ final class Seeder
                 $comment = self::clean($c['comment'] ?? null);
                 $meaning = $cdesc !== '' ? $cdesc : $comment;
                 if ($meaning === '' && $clabel === '') {
+                    continue;
+                }
+                if (isset($described["$table\0$column"])) {
+                    $skipped++;
                     continue;
                 }
                 $name = $clabel !== '' ? $clabel : self::humanize($column);
@@ -160,8 +177,8 @@ final class Seeder
         return trim((string) ($v ?? ''));
     }
 
-    private static function clip(string $name): string
+    private static function clip(string $name, int $max = 128): string
     {
-        return strlen($name) > 128 ? rtrim(substr($name, 0, 125)) . '...' : $name;
+        return mb_strlen($name) > $max ? rtrim(mb_substr($name, 0, $max - 3)) . '...' : $name;
     }
 }

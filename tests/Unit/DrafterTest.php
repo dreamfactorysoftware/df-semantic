@@ -97,4 +97,89 @@ class DrafterTest extends TestCase
         $this->assertNull($r['accepted'][0]['description']);
         $this->assertCount(1, $r['rejected']);
     }
+
+    public function testParseSkipsThinkingAndBracketsInProse(): void
+    {
+        $json = '{"entries": [{"kind": "term", "name": "a", "definition": {"meaning": "m"}}]}';
+        foreach ([
+            "<think>Tables: [claims, members]. Status is coded {0,1,2,3}.</think>\n$json",
+            "Status is coded {0,1}. Here it is: $json",
+            "$json\nStatus is coded {0,1}.",
+        ] as $reply) {
+            $this->assertSame(['a'], array_column(Drafter::parse($reply, $partial), 'name'), $reply);
+            $this->assertFalse($partial);
+        }
+        $literal = '{"entries": [{"kind": "term", "name": "<think>", "definition": {"meaning": "a tag"}}]}';
+        $this->assertSame('<think>', Drafter::parse($literal)[0]['name'], 'valid JSON is taken as it is');
+    }
+
+    public function testParseKeepsTheCompleteEntriesOfATruncatedReply(): void
+    {
+        $entry = static fn (string $n) => '{"kind": "term", "name": "' . $n . '", "definition": {"meaning": "a } and \" in text", "synonyms": ["x"]}}';
+        $cut = '{"entries": [' . $entry('a') . ', ' . $entry('b') . ', ' . substr($entry('c'), 0, 60);
+        foreach ([$cut, "```json\n$cut", substr($cut, strlen('{"entries": '))] as $reply) {
+            $this->assertSame(['a', 'b'], array_column(Drafter::parse($reply, $partial), 'name'), $reply);
+            $this->assertTrue($partial);
+        }
+        Drafter::parse('{"entries": [' . $entry('a') . ']}', $partial);
+        $this->assertFalse($partial, 'a whole reply is not partial');
+
+        try {
+            Drafter::parse('{"entries": [{"kind": "term", "na', $partial);
+            $this->fail('nothing to keep');
+        } catch (InvalidDefinition $e) {
+            $this->assertTrue($partial);
+            $this->assertStringContainsString('no complete entry could be read', $e->getMessage());
+        }
+    }
+
+    public function testSamplesAreShortTextWithBinaryReplaced(): void
+    {
+        $model = ['service' => 'db', 'tables' => ['notes' => [
+            'columns' => [['name' => 'body']],
+            'sample_data' => [['id' => 7, 'body' => str_repeat('é', 5000), 'hash' => "\xff\xfe\x00", 'tags' => ['a' => str_repeat('b', 500)], 'gone' => null]],
+            'enum_values' => ['kind' => [str_repeat('k', 300), 'short']],
+        ]]];
+        $user = Drafter::prompt($model, [], [], 10, true)[1]['content'];
+        $sent = json_decode(substr($user, strpos($user, '{')), true)['tables']['notes'];
+        $this->assertSame(str_repeat('é', 100) . '…', $sent['sample_data'][0]['body']);
+        $this->assertSame('<binary>', $sent['sample_data'][0]['hash']);
+        $this->assertSame(101, mb_strlen($sent['sample_data'][0]['tags']));
+        $this->assertSame(7, $sent['sample_data'][0]['id']);
+        $this->assertNull($sent['sample_data'][0]['gone']);
+        $this->assertSame([str_repeat('k', 100) . '…', 'short'], $sent['enum_values']['kind']);
+
+        $model['tables']['notes']['columns'][0]['description'] = "caf\xe9";
+        $this->assertStringContainsString('"notes"', Drafter::prompt($model, [])[1]['content'], 'undecodable text elsewhere does not empty the model');
+    }
+
+    public function testPromptNamesObjectsOnlyAsTheApiDoes(): void
+    {
+        $model = ['description' => 'Shows sample data', 'tables' => ['people' => ['table' => 'tbl_members', 'columns' => [['name' => 'fullName', 'column' => 'full_nm']]]]];
+        $user = Drafter::prompt($model, [])[1]['content'];
+        $this->assertStringContainsString('"people"', $user);
+        $this->assertStringContainsString('fullName', $user);
+        $this->assertStringNotContainsString('tbl_members', $user);
+        $this->assertStringNotContainsString('full_nm', $user);
+        $this->assertStringNotContainsString('Shows sample data', $user);
+    }
+
+    public function testScreenComparesNamesIgnoringCaseInEveryScript(): void
+    {
+        $entry = static fn (string $n) => ['kind' => 'term', 'name' => $n, 'definition' => ['meaning' => 'm']];
+        $r = Drafter::screen([$entry('über'), $entry('Öl'), $entry('öl')], self::columnsOf(), [['kind' => 'term', 'name' => 'ÜBER']]);
+        $this->assertSame(['Öl'], array_column($r['accepted'], 'name'));
+        $this->assertSame([1], array_column($r['accepted'], 'index'));
+        $this->assertSame(['über', 'öl'], array_column($r['rejected'], 'name'));
+    }
+
+    public function testTheConfidenceRemarkCanBeTakenOffAgain(): void
+    {
+        $this->assertSame('Total paid. (AI draft, confidence 0.9)', Drafter::withConfidence('Total paid.', 0.9));
+        $this->assertSame('Total paid.', Drafter::withConfidence('Total paid.', null));
+        $this->assertSame('Total paid.', Drafter::withoutConfidence('Total paid. (AI draft, confidence 0.9)'));
+        $this->assertNull(Drafter::withoutConfidence(Drafter::withConfidence(null, 1.0)));
+        $this->assertNull(Drafter::withoutConfidence(null));
+        $this->assertSame('An (AI draft, confidence 0.9) inside stays.', Drafter::withoutConfidence('An (AI draft, confidence 0.9) inside stays.'));
+    }
 }

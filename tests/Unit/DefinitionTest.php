@@ -58,12 +58,43 @@ class DefinitionTest extends TestCase
     {
         $this->assertSame(['kind must be one of: term, metric, query, note'], self::errors('widget', []));
         $this->assertContains('meaning is required', self::errors('term', []));
-        $errs = self::errors('metric', ['table' => 'x y', 'aggregates' => [['function' => 'MEDIAN', 'field' => '*']]]);
+        $errs = self::errors('metric', ['table' => ' ', 'aggregates' => [['function' => 'MEDIAN', 'field' => '*']]]);
         $this->assertContains('table must be a table name', $errs);
         $this->assertContains('aggregates[0].function must be one of SUM, COUNT, AVG, MIN, MAX', $errs);
         $this->assertContains('aggregates[0]: * only works with COUNT', $errs);
         $this->assertContains('maps_to.value needs maps_to.field', self::errors('term', ['meaning' => 'm', 'maps_to' => ['table' => 't', 'value' => 1]]));
         $this->assertContains('limit must be 1..1000', self::errors('query', ['question' => 'q', 'table' => 't', 'limit' => 5000]));
+    }
+
+    /** Whether a name exists is the schema check's business; only unusable text is refused here. */
+    public function testAnyTableAndColumnNameADatabaseAllowsIsAccepted(): void
+    {
+        foreach (['Order Details', 'gl-entries', '2024_claims', 'cost$', 'Überweisung', 'dbo.orders', "it's (old)"] as $n) {
+            $this->assertSame(['table' => $n, 'field' => $n], Definition::normalize('term', ['meaning' => 'm', 'maps_to' => ['table' => $n, 'field' => $n]])['maps_to']);
+            $metric = Definition::normalize('metric', ['table' => $n, 'aggregates' => [['function' => 'SUM', 'field' => $n]], 'group_by' => [$n]]);
+            $this->assertSame([$n, $n, [$n]], [$metric['table'], $metric['aggregates'][0]['field'], $metric['group_by']]);
+            $this->assertSame([$n], Definition::normalize('query', ['question' => 'q', 'table' => $n, 'fields' => [$n]])['fields']);
+            $this->assertSame([['table' => $n, 'field' => $n]], Definition::normalize('note', ['text' => 't', 'applies_to' => [['table' => $n, 'field' => $n]]])['applies_to']);
+        }
+        foreach (['', '  ', "a\nb", "a\x00b"] as $n) {
+            $this->assertContains('maps_to needs a table', self::errors('term', ['meaning' => 'm', 'maps_to' => ['table' => $n]]));
+            $this->assertContains('fields[0] must be a column name', self::errors('query', ['question' => 'q', 'table' => 't', 'fields' => [$n]]));
+            $this->assertContains('group_by[0] must be a column name', self::errors('metric', ['table' => 't', 'aggregates' => [['function' => 'COUNT', 'field' => '*']], 'group_by' => [$n]]));
+        }
+    }
+
+    public function testEmptyColumnListsAreLeftOut(): void
+    {
+        $this->assertArrayNotHasKey('fields', Definition::normalize('query', ['question' => 'q', 'table' => 't', 'fields' => []]));
+        $this->assertArrayNotHasKey('group_by', Definition::normalize('metric', ['table' => 't', 'aggregates' => [['function' => 'COUNT', 'field' => '*']], 'group_by' => []]));
+    }
+
+    public function testParamsCannotBeOptional(): void
+    {
+        $query = static fn (array $param) => ['question' => 'q', 'table' => 't', 'filter' => 'a = {a}', 'params' => [['name' => 'a'] + $param]];
+        $this->assertStringContainsString('params[0] (a) cannot be optional', implode('; ', self::errors('query', $query(['required' => false]))));
+        $this->assertTrue(Definition::normalize('query', $query(['required' => true]))['params'][0]['required']);
+        $this->assertTrue(Definition::normalize('query', $query([]))['params'][0]['required']);
     }
 
     public function testNoteDefinition(): void
@@ -143,5 +174,27 @@ class DefinitionTest extends TestCase
         $this->assertSame(['orders' => ['id']], Definition::references('query', $def), 'no resolver: related names are not tables');
         $resolve = static fn (string $table, string $rel) => ['customers_by_customer_id' => ['customers'], 'items_by_order_id' => ['order_items', 'products']][$rel] ?? [$rel];
         $this->assertSame(['orders' => ['id'], 'customers' => [], 'order_items' => [], 'products' => []], Definition::references('query', $def, $resolve));
+    }
+
+    public function testANullValueWithoutAFieldCountsAsLeftOut(): void
+    {
+        $def = Definition::normalize('term', ['meaning' => 'm', 'maps_to' => ['table' => 't', 'field' => null, 'value' => null, 'filter' => null]]);
+        $this->assertSame(['table' => 't'], $def['maps_to']);
+        $def = Definition::normalize('term', ['meaning' => 'm', 'maps_to' => ['table' => 't', 'field' => 'f', 'value' => null]]);
+        $this->assertSame(['table' => 't', 'field' => 'f', 'value' => null], $def['maps_to']);
+    }
+
+    public function testColumnNamesWithADotAreCheckedAndAStarIsNotAColumn(): void
+    {
+        $this->assertSame(['t' => ['a.b']], Definition::references('term', ['maps_to' => ['table' => 't', 'field' => 'a.b']]));
+        foreach ([['term', ['meaning' => 'm', 'maps_to' => ['table' => 't', 'field' => '*']]],
+                     ['note', ['text' => 'x', 'applies_to' => [['table' => 't', 'field' => '*']]]]] as [$kind, $def]) {
+            try {
+                Definition::normalize($kind, $def);
+                $this->fail("$kind accepted *");
+            } catch (\Throwable $e) {
+                $this->assertStringContainsString('must be a column name', $e->getMessage());
+            }
+        }
     }
 }

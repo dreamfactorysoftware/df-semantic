@@ -65,4 +65,43 @@ class SeederTest extends TestCase
         $c = Seeder::candidates([['name' => 't', 'label' => $long, 'description' => 'd', 'columns' => []]]);
         $this->assertLessThanOrEqual(128, strlen($c[0]['name']));
     }
+
+    private static function column(string $table, string $column, ?string $label, string $comment = 'c'): array
+    {
+        return ['name' => $table, 'label' => null, 'description' => null, 'columns' => [['name' => $column, 'label' => $label, 'description' => null, 'comment' => $comment]]];
+    }
+
+    public function testLongLabelsStayDistinctAndValid(): void
+    {
+        foreach ([str_repeat('x', 165), str_repeat('語', 200), str_repeat('😀', 130)] as $label) {
+            $tables = [self::column('a', 'x', $label), self::column('b', 'x', $label), self::column(str_repeat('t', 150), 'x', $label)];
+            $tables[1]['columns'][] = ['name' => 'y', 'label' => $label, 'description' => null, 'comment' => null];
+            $names = array_column(Seeder::candidates($tables), 'name');
+            $this->assertCount(4, array_unique($names));
+            foreach ($names as $n) {
+                $this->assertTrue(mb_check_encoding($n, 'UTF-8'));
+                $this->assertLessThanOrEqual(128, mb_strlen($n));
+            }
+        }
+        $this->assertSame(str_repeat('語', 50), Seeder::candidates([self::column('a', 'x', str_repeat('語', 50))])[0]['name'], '128 counts characters');
+    }
+
+    public function testNamesDifferingOnlyInCaseClash(): void
+    {
+        $c = Seeder::candidates([self::column('a', 'x', 'Über'), self::column('b', 'x', 'über')]);
+        $this->assertSame(['Über', 'über (b)'], array_column($c, 'name'));
+    }
+
+    public function testWhatTheCatalogDescribesIsSkippedAndItsNamesAreTaken(): void
+    {
+        $existing = [
+            ['name' => 'Status', 'definition' => ['meaning' => 'm', 'maps_to' => ['table' => 'loans', 'field' => 'status']]],
+            ['name' => 'open', 'definition' => ['meaning' => 'm', 'maps_to' => ['table' => 'members', 'field' => 'state', 'value' => null]]],
+            ['name' => 'no mapping', 'definition' => ['meaning' => 'm']],
+        ];
+        $tables = [self::column('applications', 'status', null), self::column('loans', 'status', null), self::column('members', 'state', null)];
+        $c = Seeder::candidates($tables, $existing, $skipped);
+        $this->assertSame(['status (applications)', 'state'], array_column($c, 'name'), 'a term for one value does not describe the column');
+        $this->assertSame(1, $skipped);
+    }
 }

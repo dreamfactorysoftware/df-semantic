@@ -18,9 +18,14 @@ namespace DreamFactory\Core\Semantic;
  * callers that can read every table of the service, unless an admin marks it service_wide,
  * in which case anyone who can read the service's data model sees it.
  *
- * params: [{name, type: string|number|integer|boolean|date, required?, description?}]. A filter
- * refers to a param as {name}; every placeholder must be declared and every declared param used.
+ * params: [{name, type: string|number|integer|boolean|date, description?}]. A filter refers to a
+ * param as {name}; every placeholder must be declared and every declared param used. Every param
+ * must be supplied when the entry runs: `required` is stored as true and false is refused.
  * `limit` and `offset` are reserved (the query tool's paging arguments).
+ *
+ * Table, column and relationship names are the ones the REST API accepts (the alias when one is
+ * set). Any non-empty name without control characters is well formed; SchemaCheck decides whether
+ * the service has it.
  *
  * Every text value must be a string (numbers are accepted and kept as text); a list or object
  * where text is expected is a validation error, never cast.
@@ -33,7 +38,6 @@ final class Definition
     public const PARAM_TYPES = ['string', 'number', 'integer', 'boolean', 'date'];
     public const SEVERITIES = ['info', 'warning'];
     public const RESERVED_PARAMS = ['limit', 'offset'];
-    private const IDENT = '/^[A-Za-z_][A-Za-z0-9_.]*$/';
 
     /**
      * Validate and normalise a definition.
@@ -99,7 +103,7 @@ final class Definition
             if ($table === null || $table === '') {
                 return;
             }
-            $refs[$table] = array_values(array_unique(array_merge($refs[$table] ?? [], array_filter($fields, static fn ($f) => $f !== '*' && !str_contains((string) $f, '.')))));
+            $refs[$table] = array_values(array_unique(array_merge($refs[$table] ?? [], array_filter($fields, static fn ($f) => $f !== '*'))));
         };
         switch ($kind) {
             case 'term':
@@ -156,18 +160,19 @@ final class Definition
         }
         if (isset($def['maps_to'])) {
             $map = $def['maps_to'];
-            if (!is_array($map) || !is_string($map['table'] ?? null) || !preg_match(self::IDENT, $map['table'])) {
+            if (!is_array($map) || !self::isName($map['table'] ?? null)) {
                 $errors[] = 'maps_to needs a table';
             } else {
                 $clean = ['table' => $map['table']];
                 if (isset($map['field'])) {
-                    if (is_string($map['field']) && preg_match(self::IDENT, $map['field'])) {
+                    if (self::isName($map['field']) && $map['field'] !== '*') {
                         $clean['field'] = $map['field'];
                     } else {
                         $errors[] = 'maps_to.field must be a column name';
                     }
                 }
-                if (array_key_exists('value', $map)) {
+                // Without a field, a null value says nothing and counts as left out.
+                if (array_key_exists('value', $map) && ($map['value'] !== null || isset($map['field']))) {
                     if (!isset($clean['field'])) {
                         $errors[] = 'maps_to.value needs maps_to.field';
                     } elseif ($map['value'] !== null && !is_scalar($map['value'])) {
@@ -208,7 +213,7 @@ final class Definition
             if (!in_array($fn, self::FUNCTIONS, true)) {
                 $errors[] = "aggregates[$i].function must be one of " . implode(', ', self::FUNCTIONS);
             }
-            if ($field === '' || ($field !== '*' && !preg_match(self::IDENT, $field))) {
+            if (!self::isName($field)) {
                 $errors[] = "aggregates[$i].field must be a column name or *";
             } elseif ($field === '*' && $fn !== 'COUNT') {
                 $errors[] = "aggregates[$i]: * only works with COUNT";
@@ -223,7 +228,8 @@ final class Definition
             $out['aggregates'][] = $agg;
         }
         self::optionalText($def, 'filter', $out, $errors);
-        if (isset($def['group_by'])) {
+        // An empty list means the same as leaving it out.
+        if (isset($def['group_by']) && $def['group_by'] !== []) {
             $out['group_by'] = self::columnList($def['group_by'], 'group_by', $errors);
         }
         self::optionalText($def, 'unit', $out, $errors);
@@ -234,7 +240,7 @@ final class Definition
     private static function query(array $def, array &$errors): array
     {
         $out = ['question' => self::text($def, 'question', true, $errors), 'table' => self::ident($def, 'table', $errors)];
-        if (isset($def['fields'])) {
+        if (isset($def['fields']) && $def['fields'] !== []) {
             $out['fields'] = self::columnList($def['fields'], 'fields', $errors);
         }
         foreach (['filter', 'order', 'related'] as $k) {
@@ -267,13 +273,13 @@ final class Definition
             } else {
                 $targets = [];
                 foreach (array_values($def['applies_to']) as $i => $t) {
-                    if (!is_array($t) || !is_string($t['table'] ?? null) || !preg_match(self::IDENT, $t['table'])) {
+                    if (!is_array($t) || !self::isName($t['table'] ?? null)) {
                         $errors[] = "applies_to[$i] needs a table";
                         continue;
                     }
                     $clean = ['table' => $t['table']];
                     if (isset($t['field'])) {
-                        if (is_string($t['field']) && preg_match(self::IDENT, $t['field'])) {
+                        if (self::isName($t['field']) && $t['field'] !== '*') {
                             $clean['field'] = $t['field'];
                         } else {
                             $errors[] = "applies_to[$i].field must be a column name";
@@ -300,7 +306,7 @@ final class Definition
         $out = [];
         foreach ($params as $i => $p) {
             if (!is_array($p)) {
-                $errors[] = "params[$i] must be {name, type, required?, description?}";
+                $errors[] = "params[$i] must be {name, type, description?}";
                 continue;
             }
             $name = (string) self::scalarText($p['name'] ?? '', "params[$i].name", $errors);
@@ -316,7 +322,10 @@ final class Definition
             if (!in_array($type, self::PARAM_TYPES, true)) {
                 $errors[] = "params[$i].type must be one of " . implode(', ', self::PARAM_TYPES);
             }
-            $param = ['name' => $name, 'type' => $type, 'required' => (bool) ($p['required'] ?? true)];
+            if (!($p['required'] ?? true)) {
+                $errors[] = "params[$i] ($name) cannot be optional: every param must be supplied, so leave `required` out or set it to true";
+            }
+            $param = ['name' => $name, 'type' => $type, 'required' => true];
             if (!empty($p['description'])) {
                 $desc = self::scalarText($p['description'], "params[$i].description", $errors);
                 if ($desc !== null) {
@@ -373,9 +382,14 @@ final class Definition
         $out = [];
         foreach (array_values($value) as $i => $item) {
             $text = self::scalarText($item, "{$key}[$i]", $errors);
-            if ($text !== null) {
-                $out[] = $text;
+            if ($text === null) {
+                continue;
             }
+            if (!self::isName($text)) {
+                $errors[] = "{$key}[$i] must be a column name";
+                continue;
+            }
+            $out[] = $text;
         }
 
         return $out;
@@ -416,10 +430,16 @@ final class Definition
         return $v;
     }
 
+    /** A usable table or column name: text that is not blank and has no control characters. */
+    private static function isName(mixed $name): bool
+    {
+        return is_string($name) && trim($name) !== '' && !preg_match('/[\x00-\x1F\x7F]/', $name);
+    }
+
     private static function ident(array $def, string $key, array &$errors): string
     {
         $v = is_string($def[$key] ?? null) ? $def[$key] : '';
-        if (!preg_match(self::IDENT, $v)) {
+        if (!self::isName($v)) {
             $errors[] = "$key must be a table name";
         }
 

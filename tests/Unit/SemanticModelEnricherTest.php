@@ -2,6 +2,8 @@
 
 namespace DreamFactory\Core\Semantic\Tests\Unit;
 
+use DreamFactory\Core\Database\Schema\RelationSchema;
+use DreamFactory\Core\Database\Schema\TableSchema;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
 use PHPUnit\Framework\TestCase;
 
@@ -44,7 +46,7 @@ class SemanticModelEnricherTest extends TestCase
         $s = $m['semantics'];
 
         $this->assertSame(['term' => 'cancelled order', 'meaning' => 'Cancelled before shipping', 'table' => 'orders', 'field' => 'status', 'value' => 3], $s['glossary'][0], 'mapping is inlined, nulls dropped');
-        $this->assertSame(['3' => 'cancelled order'], $m['tables']['orders']['columns'][1]['value_meanings']);
+        $this->assertSame('{"3":"cancelled order"}', json_encode($m['tables']['orders']['columns'][1]['value_meanings']));
 
         $this->assertSame('aggregate_data', $s['metrics'][0]['run_with']['tool']);
         $this->assertSame(['table_name' => 'orders', 'aggregates' => [['function' => 'SUM', 'field' => 'total']]], $s['metrics'][0]['run_with']['arguments']);
@@ -56,6 +58,43 @@ class SemanticModelEnricherTest extends TestCase
         $this->assertArrayNotHasKey('description', $s['verified_queries'][0], 'null description dropped');
         $this->assertStringContainsString('{param}', $s['guidance']);
         $this->assertStringNotContainsString('prefixed', $s['guidance'], 'tool style is the daemon\'s business');
+    }
+
+    public function testValueMeaningsIsAnObjectAndNullIsAValue(): void
+    {
+        $term = static fn (string $name, mixed $value) => ['kind' => 'term', 'name' => $name, 'description' => null,
+            'definition' => ['meaning' => 'm', 'maps_to' => ['table' => 'orders', 'field' => 'status', 'value' => $value]]];
+        $column = static fn (array $entries) => json_encode(SemanticModelEnricher::apply(self::model(), $entries, 'db', true)['tables']['orders']['columns'][1]['value_meanings']);
+        $this->assertSame('{"0":"received","1":"in review"}', $column([$term('received', 0), $term('in review', 1)]));
+        $this->assertSame('{"null":"undecided"}', $column([$term('undecided', null)]));
+
+        $s = SemanticModelEnricher::apply(self::model(), [$term('undecided', null)], 'db', true)['semantics'];
+        $this->assertSame(['term' => 'undecided', 'meaning' => 'm', 'table' => 'orders', 'field' => 'status', 'value' => null], $s['glossary'][0]);
+    }
+
+    public function testRelatedTablesAreResolvedByApiNames(): void
+    {
+        $orders = new TableSchema(['name' => 'tbl_orders', 'alias' => 'orders']);
+        $orders->addRelation(new RelationSchema(['name' => 'tbl_customers_by_customer_id', 'alias' => 'customer', 'type' => RelationSchema::BELONGS_TO, 'field' => ['customer_id'], 'ref_table' => 'tbl_customers', 'ref_field' => ['id']]));
+        $service = new class(['tbl_orders' => $orders, 'tbl_customers' => new TableSchema(['name' => 'tbl_customers', 'alias' => 'customers'])]) {
+            public function __construct(private array $tables)
+            {
+            }
+
+            public function getTableNames(): array
+            {
+                return $this->tables;
+            }
+
+            public function getTableSchema(string $name): ?TableSchema
+            {
+                return $this->tables[$name] ?? null;
+            }
+        };
+        $resolve = SemanticModelEnricher::relatedResolver($service);
+        $this->assertSame(['customers'], $resolve('orders', 'customer'));
+        $this->assertSame(['customers'], $resolve('orders', '*'));
+        $this->assertSame(['tbl_customers_by_customer_id'], $resolve('orders', 'tbl_customers_by_customer_id'), 'the database name reaches nothing');
     }
 
     public function testNotesBecomeWarningsAheadOfMetricsAndInfoNotesTrail(): void

@@ -5,7 +5,9 @@ namespace DreamFactory\Core\Semantic\Enricher;
 use DreamFactory\Core\Contracts\DataModelEnricherInterface;
 use DreamFactory\Core\Enums\VerbsMask;
 use DreamFactory\Core\Semantic\Definition;
+use DreamFactory\Core\Semantic\Drafter;
 use DreamFactory\Core\Semantic\Models\SemanticEntry;
+use DreamFactory\Core\Semantic\SchemaCheck;
 use DreamFactory\Core\Services\BaseRestService;
 
 /**
@@ -35,7 +37,7 @@ class SemanticModelEnricher implements DataModelEnricherInterface
         . 'and coded values from the glossary, heed the warnings, and when a question matches a metric or verified query '
         . 'run it with its run_with tool and arguments, filling {param} placeholders with the caller\'s values (quote '
         . 'strings and dates unless the filter already quotes them). Tables under other_tables have no definitions '
-        . 'here but do exist: call get_data_model (pass tables) before answering about them. If a question uses a term '
+        . 'here but do exist: call get_data_model before answering about them. If a question uses a term '
         . 'not defined here, say which interpretation you took.';
 
     /** Uncovered table names listed in the block before the list is cut with a count. */
@@ -75,7 +77,7 @@ class SemanticModelEnricher implements DataModelEnricherInterface
         }
         try {
             foreach ($service->getTableNames() as $t) {
-                $name = is_object($t) ? $t->name : (string) $t;
+                $name = is_object($t) ? (string) $t->getName(true) : (string) $t;
                 if (!(VerbsMask::GET_MASK & (int) $service->getPermissions('_table/' . $name))) {
                     return false;
                 }
@@ -89,21 +91,24 @@ class SemanticModelEnricher implements DataModelEnricherInterface
 
     /**
      * Relationship name => the tables it reaches (ref_table, junction_table),
-     * from the service schema. An unknown name resolves to itself, which is
+     * from the service schema, all by the names the API uses (aliases). An unknown name resolves to itself, which is
      * not a table in the model, so the entry is left out.
      */
     public static function relatedResolver(object $service): callable
     {
         $cache = [];
+        $apiNames = null;
 
-        return static function (string $table, string $relationship) use ($service, &$cache): array {
+        return static function (string $table, string $relationship) use ($service, &$cache, &$apiNames): array {
             if (!array_key_exists($table, $cache)) {
                 $cache[$table] = [];
                 try {
-                    $schema = method_exists($service, 'getTableSchema') ? $service->getTableSchema($table) : null;
+                    $apiNames ??= array_flip(SchemaCheck::tableNames($service));
+                    $schema = SchemaCheck::tableSchema($service, $table);
                     foreach ($schema ? $schema->getRelations(true) : [] as $rel) {
-                        $r = is_object($rel) && method_exists($rel, 'toArray') ? $rel->toArray() : (array) $rel;
-                        $cache[$table][(string) ($r['name'] ?? '')] = array_values(array_filter([$r['ref_table'] ?? null, $r['junction_table'] ?? null], static fn ($t) => is_string($t) && $t !== ''));
+                        $r = $rel->toArray();
+                        $reached = array_filter([$r['ref_table'] ?? null, $r['junction_table'] ?? null], static fn ($t) => is_string($t) && $t !== '');
+                        $cache[$table][(string) $rel->getName(true)] = array_values(array_map(static fn ($t) => (string) ($apiNames[$t] ?? $t), $reached));
                     }
                 } catch (\Throwable $e) {
                     $cache[$table] = [];
@@ -151,7 +156,7 @@ class SemanticModelEnricher implements DataModelEnricherInterface
                 $def = is_array($e['definition'] ?? null) ? $e['definition'] : [];
                 $refs = Definition::references($kind, $def, $relatedTables);
                 $hidden = array_diff(array_keys($refs), array_keys($tables));
-                if ($hidden !== [] || \DreamFactory\Core\Semantic\SchemaCheck::issues($refs, $columnsOf) !== []) {
+                if ($hidden !== [] || SchemaCheck::issues($refs, $columnsOf) !== []) {
                     $omitted++;
                     continue;
                 }
@@ -176,6 +181,15 @@ class SemanticModelEnricher implements DataModelEnricherInterface
                 $map = is_array($def['maps_to'] ?? null) ? $def['maps_to'] : [];
                 if (isset($map['field']) && array_key_exists('value', $map)) {
                     $model['tables'] = self::annotateValue($model['tables'], $map['table'], $map['field'], $map['value'], (string) $e['name']);
+                }
+            }
+        }
+
+        // Always a JSON object keyed by the stored value, also when the values are 0, 1, 2, ...
+        foreach ($model['tables'] ?? [] as $t => $table) {
+            foreach ($table['columns'] ?? [] as $i => $col) {
+                if (isset($col['value_meanings'])) {
+                    $model['tables'][$t]['columns'][$i]['value_meanings'] = (object) $col['value_meanings'];
                 }
             }
         }
@@ -216,17 +230,18 @@ class SemanticModelEnricher implements DataModelEnricherInterface
     private static function build(array $e, string $kind, array $def, string $serviceName): ?array
     {
         $name = (string) $e['name'];
-        $description = is_string($e['description'] ?? null) ? $e['description'] : null;
+        $description = is_string($e['description'] ?? null) ? Drafter::withoutConfidence($e['description']) : null;
         switch ($kind) {
             case 'term':
                 $map = is_array($def['maps_to'] ?? null) ? $def['maps_to'] : [];
+                // A mapped value of null is a value ("no payment yet"), so it is kept.
                 return ['glossary', self::compact([
                     'term' => $name,
                     'meaning' => $def['meaning'] ?? null,
                     'synonyms' => $def['synonyms'] ?? null,
                     'table' => $map['table'] ?? null,
                     'field' => $map['field'] ?? null,
-                    'value' => array_key_exists('value', $map) ? $map['value'] : null,
+                ]) + (array_key_exists('value', $map) ? ['value' => $map['value']] : []) + self::compact([
                     'filter' => $map['filter'] ?? null,
                 ])];
             case 'metric':
@@ -308,7 +323,7 @@ class SemanticModelEnricher implements DataModelEnricherInterface
         }
         foreach ($tables[$table]['columns'] ?? [] as $i => $col) {
             if (($col['name'] ?? null) === $field) {
-                $tables[$table]['columns'][$i]['value_meanings'][(string) (is_bool($value) ? var_export($value, true) : $value)] = $term;
+                $tables[$table]['columns'][$i]['value_meanings'][is_bool($value) || $value === null ? strtolower(var_export($value, true)) : (string) $value] = $term;
             }
         }
 

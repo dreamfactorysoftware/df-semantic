@@ -16,6 +16,9 @@
         "dreamfactory/df-core": "~1.0.20",
         "dreamfactory/df-database": "~1.0"
     },
+    "conflict": {
+        "dreamfactory/df-schema-contracts": "<0.2.2"
+    },
     "suggest": {
         "dreamfactory/df-ai": "Draft catalog entries with an LLM (POST system/semantic/{service}/_draft) through an AI Connection, under its rate limits, budgets and usage log."
     },

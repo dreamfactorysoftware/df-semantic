@@ -4,7 +4,8 @@ namespace DreamFactory\Core\Semantic;
 
 /**
  * Fills {param} placeholders in a DreamFactory filter, by the rule the MCP
- * daemon (df-mcp-server fillArguments) applies too.
+ * daemon (df-mcp-server fillFilter) applies too. This class is the reference
+ * for which values are accepted.
  *
  * DreamFactory's filter parser splits on ") OR (" / ") AND (" even inside
  * quotes and has no escape for quotes, so a value is never trusted to stay
@@ -14,8 +15,8 @@ namespace DreamFactory\Core\Semantic;
  * - The filter is scanned left to right tracking quote state. A placeholder
  *   inside a quoted literal ('{d}', '%{q}%') gets the raw validated value;
  *   outside one, strings and dates are wrapped in single quotes.
- * - integer / number: finite numbers only, written as the number.
- * - boolean: true / false.
+ * - integer / number: finite numbers only, written as JavaScript writes them.
+ * - boolean: true / false, as a boolean or as that text.
  * - date: YYYY-MM-DD with an optional time (HH:MM[:SS]).
  * - string (and untyped): no ( ) ' " \ or control characters.
  * - inside an IN (...) list: no comma either.
@@ -24,7 +25,7 @@ namespace DreamFactory\Core\Semantic;
  */
 final class Placeholders
 {
-    private const DATE = '/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/';
+    private const DATE = '/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?\z/';
 
     /**
      * @param array<int, array<string, mixed>> $params declared params (name, type)
@@ -93,12 +94,12 @@ final class Placeholders
                 }
                 return $n;
             case 'boolean':
-                $b = is_bool($v) ? $v : (is_scalar($v) ? filter_var($v, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) : null);
-                if ($b === null) {
+                $b = is_bool($v) ? var_export($v, true) : $v;
+                if ($b !== 'true' && $b !== 'false') {
                     $errors[] = "param $name must be true or false";
                     return '';
                 }
-                return $b ? 'true' : 'false';
+                return $b;
             case 'date':
                 if (!is_string($v) || !preg_match(self::DATE, $v)) {
                     $errors[] = "param $name must be a date (YYYY-MM-DD, optionally with HH:MM[:SS])";
@@ -136,10 +137,24 @@ final class Placeholders
         if ($integer && is_float($n) && floor($n) !== $n) {
             return null;
         }
-        if ($integer && is_float($n)) {
-            return number_format($n, 0, '.', '');
+        if (is_int($n)) {
+            return (string) $n;
         }
+        if ($n == 0) {
+            return '0';
+        }
+        // Shortest text that reads back as the same number. JavaScript writes an exponent
+        // only from 1e21 up and below 1e-6, PHP earlier.
+        [$digits, $exponent] = explode('e', strtolower(var_export($n, true))) + [1 => null];
+        $digits = preg_replace('/\.0$/', '', $digits);
+        if ($exponent === null) {
+            return $digits;
+        }
+        if (abs($n) >= 1e21 || abs($n) < 1e-6) {
+            return $integer ? number_format($n, 0, '.', '') : "{$digits}e$exponent";
+        }
+        $decimals = strlen((string) substr((string) strrchr($digits, '.'), 1)) - (int) $exponent;
 
-        return (string) $n;
+        return number_format($n, max(0, $decimals), '.', '');
     }
 }
