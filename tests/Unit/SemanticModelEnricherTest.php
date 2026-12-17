@@ -105,6 +105,20 @@ class SemanticModelEnricherTest extends TestCase
         $this->assertSame(['guidance', 'warnings', 'glossary', 'metrics', 'verified_queries', 'notes', 'other_tables', 'omitted'], array_keys($s));
     }
 
+    public function testANameThatOnlyRepeatsTheTextIsNotSentTwice(): void
+    {
+        $lines = static fn (string $name, string $text, array $tables = ['orders']) => SemanticModelEnricher::apply(self::model(), [['kind' => 'note', 'name' => $name, 'description' => null,
+            'definition' => ['text' => $text, 'severity' => 'warning', 'applies_to' => array_map(static fn ($t) => ['table' => $t], $tables)]]], 'db', true)['semantics']['warnings'];
+        $text = "total is in basis points. Divide by 100\nto get percent.";
+        foreach (['total is in basis points', 'Total is in basis points.', 'total is in basis poi…', 'total is in basis ...', 'total is in basis points. Divide by 100 to get'] as $name) {
+            $this->assertSame(["orders: $text"], $lines($name, $text), $name);
+        }
+        $this->assertSame(["orders, invoices: $text"], $lines('total is in basis points', $text, ['orders', 'invoices']));
+        $this->assertSame([$text], $lines('total is in basis points', $text, []));
+        $this->assertSame(["basis points (orders): $text"], $lines('basis points', $text), 'a name of its own stays');
+        $this->assertSame(["… (orders): $text"], $lines('…', $text));
+    }
+
     public function testTablesWithoutDefinitionsAreListedSoTheAgentLooksThemUp(): void
     {
         $s = SemanticModelEnricher::apply(self::model(), self::entries(), 'db', true)['semantics'];

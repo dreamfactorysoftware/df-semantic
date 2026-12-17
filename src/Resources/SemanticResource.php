@@ -3,6 +3,7 @@
 namespace DreamFactory\Core\Semantic\Resources;
 
 use DreamFactory\Core\Enums\ServiceRequestorTypes;
+use DreamFactory\Core\Enums\ServiceTypeGroups;
 use DreamFactory\Core\Enums\Verbs;
 use DreamFactory\Core\Exceptions\BadRequestException;
 use DreamFactory\Core\Exceptions\ForbiddenException;
@@ -15,18 +16,22 @@ use DreamFactory\Core\Semantic\Definition;
 use DreamFactory\Core\Semantic\Drafter;
 use DreamFactory\Core\Semantic\DryRun;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
+use DreamFactory\Core\Semantic\EntryRequest;
 use DreamFactory\Core\Semantic\InvalidDefinition;
 use DreamFactory\Core\Semantic\Models\SemanticEntry;
 use DreamFactory\Core\Semantic\NotCheckable;
 use DreamFactory\Core\Semantic\RateLimitGuard;
 use DreamFactory\Core\Semantic\SchemaCheck;
 use DreamFactory\Core\Semantic\Seeder;
+use DreamFactory\Core\Semantic\Visibility;
 use DreamFactory\Core\Utility\Session;
+use Illuminate\Contracts\Support\Arrayable;
+use Illuminate\Support\Collection;
 
 /**
  * /api/v2/system/semantic
  *
- *   GET    /                               services with catalog counts by kind and status
+ *   GET    /[?all=1]                       services with catalog counts by kind and status; all=1 adds the databases without entries
  *   GET    /{service}[?kind=&status=]      entries of one database service
  *   GET    /{service}/{id}                 one entry
  *   GET    /{service}/_preview             the `semantics` block approved entries add to the data model
@@ -35,6 +40,7 @@ use DreamFactory\Core\Utility\Session;
  *   POST   /{service}/_import[?approve=1]  upsert entries from an export document, by kind + name
  *   POST   /{service}/_seed[?dry_run=1]    draft terms from table/column descriptions, labels and DB comments
  *   POST   /{service}/_draft                draft entries with an LLM: {ai_service, tables?, max_entries?, max_tokens?, model?, dry_run?, include_samples?}
+ *   POST   /{service}/_request             the GET an entry stands for, built and not run: {id} or {kind, definition}, params?, limit?
  *   POST   /{service}/{id}/approve         validate against the live schema, then approve
  *   POST   /{service}/{id}/unapprove       back to draft
  *   POST   /{service}/_validate            re-check approved entries against the live schema; mark those that no longer match stale
@@ -44,10 +50,12 @@ use DreamFactory\Core\Utility\Session;
  * Entry: {kind: term|metric|query|note, name, description?, definition}. See Definition for shapes.
  *
  * Access: besides access to system/semantic, a caller that is not a sysadmin needs access to
- * the database service itself: reading its catalog needs GET on its _schema or _table/*;
- * changing it needs PATCH on its _schema (catalog entries are schema metadata, like the
- * descriptions and labels a PATCH to _schema records). Names are unique per service and kind,
- * compared case-insensitively on every system database.
+ * the database service itself: reading its catalog (_request included) needs GET on its
+ * _schema or _table/*; changing it needs PATCH on its _schema (catalog entries are schema
+ * metadata, like the descriptions and labels a PATCH to _schema records). Such a caller sees,
+ * counts and changes only entries whose tables its role can read (see Visibility), and
+ * _request answers for any other table as if it did not exist. Names are unique per
+ * service and kind, compared case-insensitively on every system database.
  */
 class SemanticResource extends BaseRestResource
 {
@@ -58,7 +66,7 @@ class SemanticResource extends BaseRestResource
     {
         [$service, $id] = $this->path();
         if ($service === null) {
-            return ['resource' => $this->overview()];
+            return ['resource' => $this->overview(filter_var($this->request->getParameter('all', false), FILTER_VALIDATE_BOOLEAN))];
         }
         $svc = $this->dbService($service, Verbs::GET);
         if ($id === '_preview') {
@@ -66,6 +74,9 @@ class SemanticResource extends BaseRestResource
         }
         if ($id === '_export') {
             return $this->export($svc);
+        }
+        if ($id === '_request') {
+            return $this->entryRequest($svc); // a POST sent as X-HTTP-Method: GET, for a role that has only GET here
         }
         if ($id !== null) {
             return $this->entry($svc, $id)->toApi($svc->getName());
@@ -77,7 +88,7 @@ class SemanticResource extends BaseRestResource
             }
         }
 
-        return ['resource' => $q->orderBy('kind')->orderBy('name')->get()->map(fn ($e) => $e->toApi($svc->getName()))->all()];
+        return ['resource' => $this->visible($svc, $q->orderBy('kind')->orderBy('name')->get())->map(fn ($e) => $e->toApi($svc->getName()))->all()];
     }
 
     protected function handlePOST()
@@ -85,6 +96,9 @@ class SemanticResource extends BaseRestResource
         [$service, $id, $action] = $this->path();
         if ($service === null) {
             throw new BadRequestException('POST to /system/semantic/{service}.');
+        }
+        if ($id === '_request') {
+            return $this->entryRequest($this->dbService($service, Verbs::GET)); // changes nothing
         }
         $svc = $this->dbService($service, Verbs::POST);
         if ($id === '_validate') {
@@ -103,7 +117,7 @@ class SemanticResource extends BaseRestResource
             return $action === 'approve' ? $this->approve($svc, $this->entry($svc, $id)) : $this->unapprove($svc, $this->entry($svc, $id));
         }
         if ($id !== null) {
-            throw new BadRequestException('Supported: POST {service}, {service}/_validate, {service}/_import, {service}/_seed, {service}/_draft, {service}/{id}/approve|unapprove.');
+            throw new BadRequestException('Supported: POST {service}, {service}/_validate, {service}/_import, {service}/_seed, {service}/_draft, {service}/_request, {service}/{id}/approve|unapprove.');
         }
 
         // All or nothing: check every record first, then store them in one transaction.
@@ -209,7 +223,14 @@ class SemanticResource extends BaseRestResource
 
         return [
             $path => [
-                'get' => $op("get{$name}SemanticCatalogs", 'List the services that have catalog entries, with counts by kind and status.', 'Counts per service', $list($object)),
+                'get' => $op("get{$name}SemanticCatalogs", 'List the services that have catalog entries, with counts by kind and status.', 'Counts per service', $list([
+                    'type' => 'object', 'properties' => [
+                        'service' => $string,
+                        'label' => $string,
+                        'type' => $string,
+                        'counts' => ['type' => 'object', 'description' => 'Number of entries by kind, then by status. Empty for a database without entries.'],
+                    ],
+                ]), ['parameters' => [$flag('all', 'Also list every active database service without entries.')]]),
             ],
             "$path/{service}" => [
                 'parameters' => [$service],
@@ -257,6 +278,31 @@ class SemanticResource extends BaseRestResource
             "$path/{service}/_validate" => [
                 'parameters' => [$service],
                 'post' => $op("validate{$name}SemanticCatalog", 'Check every approved entry against the live schema and mark those that no longer match stale.', 'What was checked, what became stale, and what the caller\'s role could not check'),
+            ],
+            "$path/{service}/_request" => [
+                'parameters' => [$service],
+                'post' => $op("request{$name}SemanticEntry", 'Build the GET request a metric, query or term stands for, filled with param values. It is returned, not run: send it yourself.', 'The request', [
+                    'type' => 'object', 'properties' => [
+                        'method' => ['type' => 'string', 'enum' => [Verbs::GET]],
+                        'path' => ['type' => 'string', 'description' => 'URL-encoded, relative to /api/v2.'],
+                        'query' => ['type' => 'object', 'description' => 'Query parameters, not URL-encoded.'],
+                        'columns' => ['type' => 'array', 'description' => 'Metrics only: what each result column is, in order.', 'items' => [
+                            'type' => 'object', 'properties' => [
+                                'key' => ['type' => 'string', 'description' => 'What the column is called in each result row. Compare it ignoring letter case: some databases fold it.'],
+                                'label' => $string,
+                                'aggregate' => ['type' => 'boolean'],
+                            ],
+                        ]],
+                    ],
+                ], ['requestBody' => $body([
+                    'type' => 'object', 'properties' => [
+                        'id' => ['type' => 'integer', 'description' => 'A stored entry, in any status. Or send `kind` and `definition`.'],
+                        'kind' => $input['kind'],
+                        'definition' => $input['definition'],
+                        'params' => ['type' => 'object', 'description' => 'A value for every param of the definition, by name.'],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => EntryRequest::MAX_LIMIT, 'default' => EntryRequest::DEFAULT_LIMIT],
+                    ],
+                ])]),
             ],
             "$path/{service}/{id}" => [
                 'parameters' => [$service, $id],
@@ -349,10 +395,37 @@ class SemanticResource extends BaseRestResource
         return (bool) Session::checkServicePermission(Verbs::PATCH, $service, '_schema', $requestor, false);
     }
 
+    /** What of a service's catalog the caller may see. Without $svc nothing is read from the service. */
+    private function visibility(string $service, ?object $svc = null): Visibility
+    {
+        $requestor = $this->request ? $this->request->getRequestorType() : ServiceRequestorTypes::API;
+        $mayGet = static fn (string $component) => (bool) Session::checkServicePermission(Verbs::GET, $service, $component, $requestor, false);
+
+        return new Visibility(
+            Session::isSysAdmin() || Visibility::coversEveryTable($service, $mayGet, (array) Session::get('role.services')),
+            $mayGet,
+            $svc === null ? null : SchemaCheck::relations($svc)
+        );
+    }
+
+    /**
+     * The entries among $entries the caller may see.
+     *
+     * @param Collection<int, SemanticEntry> $entries
+     * @return Collection<int, SemanticEntry>
+     */
+    private function visible(object $svc, Collection $entries): Collection
+    {
+        $visibility = $this->visibility($svc->getName(), $svc);
+
+        return $entries->filter(static fn (SemanticEntry $e) => $visibility->seesEntry((string) $e->kind, $e->definition ?? []))->values();
+    }
+
+    /** One entry. One the caller may not see answers like one that is not there. */
     private function entry(object $svc, string $id): SemanticEntry
     {
         $e = ctype_digit($id) ? SemanticEntry::where('service_id', $svc->getServiceId())->find((int) $id) : null;
-        if (!$e) {
+        if (!$e || !$this->visibility($svc->getName(), $svc)->seesEntry((string) $e->kind, $e->definition ?? [])) {
             throw new NotFoundException("No semantic entry $id for service {$svc->getName()}.");
         }
 
@@ -548,7 +621,8 @@ class SemanticResource extends BaseRestResource
      * Re-check every approved entry against the live schema and mark the ones that
      * no longer match stale. Nothing is marked until every entry has been tried and
      * the database still answers, so an outage changes no status. Entries the
-     * caller's role cannot try out are listed under `unchecked` and left alone.
+     * caller's role cannot try out are listed under `unchecked` and left alone; those
+     * it may not see are left alone and not mentioned.
      *
      * @return array<string, mixed>
      */
@@ -558,7 +632,7 @@ class SemanticResource extends BaseRestResource
         $columnsOf = SchemaCheck::forService($svc);
         $report = ['checked' => 0, 'stale' => [], 'unchecked' => []];
         $stale = [];
-        foreach (SemanticEntry::where('service_id', $svc->getServiceId())->where('status', 'approved')->get() as $e) {
+        foreach ($this->visible($svc, SemanticEntry::where('service_id', $svc->getServiceId())->where('status', 'approved')->get()) as $e) {
             try {
                 $issues = self::problems($svc, $e->kind, $e->definition ?? [], $columnsOf);
             } catch (NotCheckable $ex) {
@@ -609,20 +683,45 @@ class SemanticResource extends BaseRestResource
     }
 
     /**
-     * problems() for an entry being written. The cached schema is enough unless it
-     * finds a problem: the table or column may have been added since it was cached.
+     * problems() for an entry being written.
      *
      * @return string[]
      */
     private function problemsOnWrite(object $svc, string $kind, array $def): array
     {
-        $issues = self::problems($svc, $kind, $def, SchemaCheck::forService($svc));
+        return $this->onFreshSchema($svc, static fn () => self::problems($svc, $kind, $def, SchemaCheck::forService($svc)));
+    }
+
+    /**
+     * The problems $check finds. The cached schema is enough unless it finds any:
+     * the table or column may have been added since it was cached.
+     *
+     * @return string[]
+     */
+    private function onFreshSchema(object $svc, callable $check): array
+    {
+        $issues = $check();
         if ($issues !== [] && !$this->schemaRefreshed) {
             $this->refreshSchema($svc);
-            $issues = self::problems($svc, $kind, $def, SchemaCheck::forService($svc));
+            $issues = $check();
         }
 
         return $issues;
+    }
+
+    /**
+     * What an entry gets wrong about the schema, without running it. A table the
+     * caller cannot read is a table that does not exist, and so is a way to it.
+     *
+     * @return string[]
+     */
+    private function schemaProblems(object $svc, string $kind, array $def): array
+    {
+        $visibility = $this->visibility($svc->getName(), $svc);
+        $issues = SchemaCheck::issues(Definition::references($kind, $def), $visibility->columnsOf(SchemaCheck::forService($svc)));
+
+        return $issues !== [] ? $issues
+            : DryRun::schemaIssues($svc, $kind, $def, static fn (string $name) => $visibility->seesRelationship($def['table'], $name));
     }
 
     /**
@@ -674,6 +773,46 @@ class SemanticResource extends BaseRestResource
     }
 
     /**
+     * The request an entry stands for (see EntryRequest), for the caller to send as
+     * itself. It reads the schema, never the tables.
+     *
+     * @return array<string, mixed>
+     */
+    private function entryRequest(object $svc): array
+    {
+        $payload = $this->request->getPayloadData() ?? [];
+        if (isset($payload['id']) === isset($payload['definition'])) {
+            throw new BadRequestException('Send the id of an entry, or a kind and a definition.');
+        }
+        $kind = $payload['kind'] ?? '';
+        $def = $payload['definition'] ?? null;
+        if (isset($payload['id'])) {
+            $e = $this->entry($svc, is_string($payload['id']) ? $payload['id'] : (string) json_encode($payload['id']));
+            [$kind, $def] = [(string) $e->kind, $e->definition];
+        }
+        $def = $this->normalized(is_string($kind) ? $kind : '', $def);
+        $values = $payload['params'] ?? [];
+        if (!is_array($values)) {
+            throw new BadRequestException('params must be an object of names and values.');
+        }
+        $limit = filter_var($payload['limit'] ?? EntryRequest::DEFAULT_LIMIT, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => EntryRequest::MAX_LIMIT]]);
+        if ($limit === false) {
+            throw new BadRequestException('limit must be 1..' . EntryRequest::MAX_LIMIT . '.');
+        }
+        try {
+            $request = EntryRequest::build($svc->getName(), $kind, $def, $values, $limit, DryRun::computesAggregates($svc), DryRun::lowersAggregateKeys($svc));
+        } catch (InvalidDefinition $e) {
+            throw new BadRequestException($e->getMessage());
+        }
+        $issues = $this->onFreshSchema($svc, fn () => $this->schemaProblems($svc, $kind, $def));
+        if ($issues !== []) {
+            throw new BadRequestException(implode('; ', $issues));
+        }
+
+        return $request;
+    }
+
+    /**
      * A portable copy of the catalog: no ids, dates or users, so it can be
      * committed to git or imported into another environment.
      *
@@ -681,7 +820,7 @@ class SemanticResource extends BaseRestResource
      */
     private function export(object $svc): array
     {
-        $entries = SemanticEntry::where('service_id', $svc->getServiceId())->orderBy('kind')->orderBy('name')->get()
+        $entries = $this->visible($svc, SemanticEntry::where('service_id', $svc->getServiceId())->orderBy('kind')->orderBy('name')->get())
             ->map(static fn (SemanticEntry $e) => array_filter([
                 'kind' => $e->kind,
                 'name' => $e->name,
@@ -703,7 +842,8 @@ class SemanticResource extends BaseRestResource
      * the document's description and definition (a changed definition returns
      * to draft). With ?approve=true, entries the document marks approved are
      * validated against the live schema and approved; the ones that fail stay
-     * draft and are listed. One bad entry never fails the batch: each entry is
+     * draft and are listed. An existing entry the caller may not see is not
+     * changed but listed under `failed`. One bad entry never fails the batch: each entry is
      * written in its own savepoint, and a database error is reported under
      * `failed` for that entry instead of failing the request. Approval follows
      * once everything is stored.
@@ -727,9 +867,12 @@ class SemanticResource extends BaseRestResource
         };
         $toApprove = [];
         $this->exclusively($svc, function () use ($svc, $entries, $fail, &$report, &$toApprove) {
-            $stored = [];
+            $stored = $hidden = [];
+            $visibility = $this->visibility($svc->getName(), $svc);
             foreach (SemanticEntry::where('service_id', $svc->getServiceId())->get() as $e) {
-                $stored[self::key((string) $e->kind, (string) $e->name)] = $e;
+                $key = self::key((string) $e->kind, (string) $e->name);
+                $stored[$key] = $e;
+                $hidden[$key] = !$visibility->seesEntry((string) $e->kind, $e->definition ?? []);
             }
             foreach (array_values($entries) as $i => $r) {
                 $r = is_array($r) ? $r : [];
@@ -743,6 +886,9 @@ class SemanticResource extends BaseRestResource
                     $def = Definition::normalize($kind, $r['definition'] ?? null);
                     $key = self::key($kind, $name);
                     $e = $stored[$key] ?? null;
+                    if ($hidden[$key] ?? false) {
+                        throw new BadRequestException('an entry with this kind and name already exists');
+                    }
                     if ($e === null) {
                         $e = $this->storeAlone($svc, $kind, $name, $description, $def, 'imported');
                         $report['created']++;
@@ -948,7 +1094,8 @@ class SemanticResource extends BaseRestResource
         // provider already leaves it out where it knows that; the default is fine.
         $maxTokens = max(256, min(self::DRAFT_MAX_TOKENS, (int) ($param('max_tokens') ?? max(4000, 100 * $maxEntries))));
         $options = ['max_tokens' => $maxTokens, 'model' => $model];
-        $reply = $this->complete($ai, $aiName, $messages, $options);
+        $timeoutAdvice = Drafter::timeoutAdvice(count($focus) ?: $tableCount, $maxEntries);
+        $reply = $this->complete($ai, $aiName, $messages, $options, $timeoutAdvice);
         // OpenAI-style providers report `length`, Anthropic `max_tokens`; some always say `stop`.
         $cutOff = in_array(strtolower((string) ($reply['finish_reason'] ?? '')), ['length', 'max_tokens'], true);
         $advice = "Raise max_tokens (now $maxTokens, at most " . self::DRAFT_MAX_TOKENS . '), lower max_entries or pick fewer tables.';
@@ -980,7 +1127,7 @@ class SemanticResource extends BaseRestResource
                 . "; only its complete entries were used. $advice";
         }
         if (!$dryRun) {
-            $this->withinTime("The draft took too long, so nothing was stored.", self::RESPONSE_SECONDS);
+            $this->withinTime("The draft took too long, so nothing was stored. $timeoutAdvice", self::RESPONSE_SECONDS);
         }
         $store = function () use ($svc, $screened, $dryRun, &$report): void {
             foreach ($screened['accepted'] as $c) {
@@ -1035,9 +1182,9 @@ class SemanticResource extends BaseRestResource
      *
      * @return array<string, mixed>
      */
-    private function complete(object $ai, string $aiName, array $messages, array $options): array
+    private function complete(object $ai, string $aiName, array $messages, array $options, string $timeoutAdvice): array
     {
-        $provider = $this->provider($ai);
+        $provider = $this->provider($ai, $timeoutAdvice);
         $sid = (int) $ai->getServiceId();
         $providerName = method_exists($provider, 'getProviderName') ? (string) $provider->getProviderName() : '';
         $ns = 'DreamFactory\\Core\\AI\\';
@@ -1055,7 +1202,7 @@ class SemanticResource extends BaseRestResource
                 self::quietly(fn () => $usage::logError($sid, self::USAGE_RESOURCE, $providerName, (string) ($options['model'] ?? ''), $ms, $e->getMessage()));
             }
             if (str_contains($e->getMessage(), 'cURL error 28')) {
-                throw new BadRequestException("AI service '$aiName' took too long to answer ($ms ms), so nothing was drafted. Pick fewer tables, lower max_entries or use a faster model.");
+                throw new BadRequestException(($ai->getLabel() ?: $aiName) . ' did not answer in ' . max(1, (int) round($ms / 1000)) . " seconds, so nothing was drafted. $timeoutAdvice");
             }
             throw new BadRequestException("AI service '$aiName' failed: " . $e->getMessage());
         }
@@ -1096,7 +1243,7 @@ class SemanticResource extends BaseRestResource
     {
         $left = $seconds - (int) ceil(microtime(true) - (float) ($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)));
         if ($left <= 0) {
-            throw new BadRequestException("$message Pick fewer tables, lower max_entries or use a faster model.");
+            throw new BadRequestException($message);
         }
 
         return $left;
@@ -1108,9 +1255,9 @@ class SemanticResource extends BaseRestResource
      * the time the web server gives this request. The connection's own timeout
      * is tuned for chat turns.
      */
-    private function provider(object $ai): object
+    private function provider(object $ai, string $timeoutAdvice): object
     {
-        $left = self::MODEL_MIN_SECONDS + $this->withinTime('Reading the data model took too long, so the AI service was not called.', self::MODEL_SECONDS - self::MODEL_MIN_SECONDS);
+        $left = self::MODEL_MIN_SECONDS + $this->withinTime('Reading the tables took too long, so nothing was drafted.' . (str_contains($timeoutAdvice, 'tables') ? ' Try fewer tables.' : ''), self::MODEL_SECONDS - self::MODEL_MIN_SECONDS);
         $config = is_array($ai->getConfig()) ? $ai->getConfig() : [];
         $factory = 'DreamFactory\\Core\\AI\\Providers\\AiProviderFactory';
         $provider = $config !== [] && class_exists($factory) ? $factory::make(['timeout' => $left] + $config) : $ai->getProvider();
@@ -1156,22 +1303,75 @@ class SemanticResource extends BaseRestResource
         return $model;
     }
 
-    /** @return array<int, array<string, mixed>> services whose catalog the caller may read */
-    private function overview(): array
+    /**
+     * Services whose catalog the caller may read: those with entries and, with $all,
+     * every active database. Reads the service list, never a service's database: for a role that
+     * cannot read every table, queries with `related` are left out of the counts, because only
+     * the database knows which tables they reach.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function overview(bool $all): array
     {
-        $rows = SemanticEntry::selectRaw('service_id, kind, status, COUNT(*) as n')->groupBy('service_id', 'kind', 'status')->get();
-        $names = Service::whereIn('id', $rows->pluck('service_id')->unique())->pluck('name', 'id');
+        $counts = [];
+        foreach (SemanticEntry::selectRaw('service_id, kind, status, COUNT(*) as n')->groupBy('service_id', 'kind', 'status')->get() as $r) {
+            $counts[$r->service_id][$r->kind][$r->status] = (int) $r->n;
+        }
+        $services = Service::orderBy('name');
+        if (!$all) {
+            $services->whereIn('id', array_keys($counts));
+        }
+        $services = $services->get(['id', 'name', 'label', 'type', 'is_active'])->filter(fn ($s) => $this->mayAccess($s->name, Verbs::GET));
+        // Where the caller does not read every table, count entry by entry: one query for all such services.
+        $partly = $services->filter(static fn ($s) => isset($counts[$s->id]))->mapWithKeys(fn ($s) => [$s->id => $this->visibility($s->name)])
+            ->reject(static fn (Visibility $v) => $v->seesEverything());
+        if ($partly->isNotEmpty()) {
+            $counts = array_diff_key($counts, $partly->all());
+            foreach (SemanticEntry::whereIn('service_id', $partly->keys()->all())->get(['service_id', 'kind', 'status', 'definition']) as $e) {
+                if ($partly[$e->service_id]->seesEntry((string) $e->kind, $e->definition ?? [])) {
+                    $counts[$e->service_id][$e->kind][$e->status] = ($counts[$e->service_id][$e->kind][$e->status] ?? 0) + 1;
+                }
+            }
+        }
         $out = [];
-        foreach ($rows as $r) {
-            $name = $names[$r->service_id] ?? null;
-            if ($name === null || !$this->mayAccess($name, Verbs::GET)) {
+        foreach ($services as $s) {
+            $has = $counts[$s->id] ?? [];
+            if ($has === [] && !($all && $s->is_active && self::isDatabase((string) $s->type))) {
                 continue;
             }
-            $out[$name]['service'] = $name;
-            $out[$name]['counts'][$r->kind][$r->status] = (int) $r->n;
+            $out[] = ['service' => $s->name, 'label' => $s->label, 'type' => $s->type, 'counts' => $has ?: self::emptyObject()];
         }
 
-        return array_values($out);
+        return $out;
+    }
+
+    /** {} in JSON where an empty array gives []; unlike \stdClass, DreamFactory can also write it as XML. */
+    private static function emptyObject(): Arrayable
+    {
+        return new class implements Arrayable {
+            public function toArray(): array
+            {
+                return [];
+            }
+        };
+    }
+
+    /**
+     * Whether services of a type have tables to describe, judged from the type alone,
+     * so listing services builds none. Every type of the Database group does; of the
+     * others only the SQL ones (Hive, under Big Data), known by their configuration.
+     * A type that cannot be judged, such as one whose package is gone, has none.
+     */
+    private static function isDatabase(string $type): bool
+    {
+        try {
+            $info = ServiceManager::getServiceType($type);
+
+            return $info !== null && ($info->getGroup() === ServiceTypeGroups::DATABASE
+                || is_a((string) $info->getConfigHandler(), 'DreamFactory\\Core\\SqlDb\\Models\\BaseSqlDbConfig', true));
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     private function normalized(string $kind, mixed $def, string $where = 'definition'): array

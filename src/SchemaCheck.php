@@ -116,6 +116,41 @@ final class SchemaCheck
     }
 
     /**
+     * The relationships of a service's tables, all by the names the API uses (aliases).
+     *
+     * @return callable fn (string $table): ?array<string, string[]>, relationship name => the tables it
+     *                  reaches (ref_table, junction_table); null when there is no such table or it cannot be read
+     */
+    public static function relations(object $service): callable
+    {
+        $cache = [];
+        $names = null;
+
+        return static function (string $table) use ($service, &$cache, &$names): ?array {
+            if (!array_key_exists($table, $cache)) {
+                $cache[$table] = null;
+                try {
+                    $names ??= self::tableNames($service);
+                    if ($schema = self::tableSchema($service, $table, $names)) {
+                        $apiNames = array_flip($names);
+                        $relations = [];
+                        foreach ($schema->getRelations(true) as $rel) {
+                            $r = $rel->toArray();
+                            $reached = array_filter([$r['ref_table'] ?? null, $r['junction_table'] ?? null], static fn ($t) => is_string($t) && $t !== '');
+                            $relations[(string) $rel->getName(true)] = array_values(array_map(static fn ($t) => (string) ($apiNames[$t] ?? $t), $reached));
+                        }
+                        $cache[$table] = $relations;
+                    }
+                } catch (\Throwable $e) {
+                    // stays null
+                }
+            }
+
+            return $cache[$table];
+        };
+    }
+
+    /**
      * Throw when a failure is about reaching the database rather than about the
      * schema: it says nothing about whether an entry is right.
      *

@@ -96,29 +96,15 @@ class SemanticModelEnricher implements DataModelEnricherInterface
      */
     public static function relatedResolver(object $service): callable
     {
-        $cache = [];
-        $apiNames = null;
+        $relations = SchemaCheck::relations($service);
 
-        return static function (string $table, string $relationship) use ($service, &$cache, &$apiNames): array {
-            if (!array_key_exists($table, $cache)) {
-                $cache[$table] = [];
-                try {
-                    $apiNames ??= array_flip(SchemaCheck::tableNames($service));
-                    $schema = SchemaCheck::tableSchema($service, $table);
-                    foreach ($schema ? $schema->getRelations(true) : [] as $rel) {
-                        $r = $rel->toArray();
-                        $reached = array_filter([$r['ref_table'] ?? null, $r['junction_table'] ?? null], static fn ($t) => is_string($t) && $t !== '');
-                        $cache[$table][(string) $rel->getName(true)] = array_values(array_map(static fn ($t) => (string) ($apiNames[$t] ?? $t), $reached));
-                    }
-                } catch (\Throwable $e) {
-                    $cache[$table] = [];
-                }
-            }
+        return static function (string $table, string $relationship) use ($relations): array {
+            $known = $relations($table) ?? [];
             if ($relationship === '*') {
-                return array_values(array_unique(array_merge([], ...array_values($cache[$table]))));
+                return array_values(array_unique(array_merge([], ...array_values($known))));
             }
 
-            return $cache[$table][$relationship] ?? [$relationship];
+            return $known[$relationship] ?? [$relationship];
         };
     }
 
@@ -295,7 +281,10 @@ class SemanticModelEnricher implements DataModelEnricherInterface
         return null;
     }
 
-    /** "name (tables it is about): text" — a sentence the agent can act on without parsing. */
+    /**
+     * "name (tables it is about): text", a sentence the agent can act on without parsing.
+     * A name that only repeats how the text begins is left out: "tables it is about: text".
+     */
     private static function noteLine(string $name, array $def): string
     {
         $about = [];
@@ -304,9 +293,22 @@ class SemanticModelEnricher implements DataModelEnricherInterface
                 $about[] = isset($t['field']) ? "{$t['table']}.{$t['field']}" : $t['table'];
             }
         }
-        $scope = $about !== [] ? ' (' . implode(', ', array_unique($about)) . ')' : '';
+        $scope = implode(', ', array_unique($about));
+        $text = is_string($def['text'] ?? null) ? $def['text'] : '';
+        if (self::beginsWith($text, $name)) {
+            return $scope === '' ? $text : "$scope: $text";
+        }
 
-        return "$name$scope: " . (is_string($def['text'] ?? null) ? $def['text'] : '');
+        return $name . ($scope === '' ? '' : " ($scope)") . ": $text";
+    }
+
+    /** Whether $text begins with $name, whatever the letter case, spacing and the punctuation $name ends with. */
+    private static function beginsWith(string $text, string $name): bool
+    {
+        $plain = static fn (string $s) => mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $s)));
+        $start = (string) preg_replace('/[\s\p{P}]+\z/u', '', $plain($name));
+
+        return $start !== '' && str_starts_with($plain($text), $start);
     }
 
     /** Drop null keys so the block stays small. */

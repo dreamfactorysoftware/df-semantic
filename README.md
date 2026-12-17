@@ -22,7 +22,11 @@ caller can read. A plain `?model=true` is the stock model, without the block. Be
 through the normal DreamFactory pipeline: role filters, access checks and audit apply, on
 every connector.
 
-Admin API: `/api/v2/system/semantic/...` (see `src/Resources/SemanticResource.php`).
+Admin UI: AI > Semantic Catalog.
+
+Admin API: `/api/v2/system/semantic/...` (see `src/Resources/SemanticResource.php`). `GET /api/v2/system/semantic`
+lists the services that have entries with their counts by kind and status; `?all=true` adds every other active
+database the caller may read, with `counts` as `{}`.
 
 ### Names
 
@@ -48,11 +52,22 @@ cannot try out (a `related` table it cannot read, or a record filter that gets i
 ### Access
 
 Sysadmins manage every catalog. A role with access to `system/semantic` additionally needs access
-to the database service itself: reading its catalog (`GET`, `_preview`, `_export`, the overview)
+to the database service itself: reading its catalog (`GET`, `_preview`, `_export`, `_request`, the overview)
 needs `GET` on the service's `_schema` or `_table/*`; changing it (create, edit, approve, import,
 seed, draft, delete) needs `PATCH` on its `_schema`, the permission DreamFactory checks before it
 records table and field descriptions and labels. `_draft` also needs `POST` on the AI Connection's
-`chat`. `_preview` returns exactly the block an agent with the caller's access receives (df-core's
+`chat`.
+
+Such a role works only with the entries on tables it can read: an entry can be listed, exported, counted and
+changed only when the role has `GET` on the service's `_schema/{table}` or `_table/{table}` for
+every table the entry refers to, those a query reaches through `related` included. Any other entry answers as
+not found, `_request` says of a table the role cannot read that it does not exist, `_validate` skips the entry,
+and `_import` lists it under `failed` instead of changing it. `_schema` alone therefore shows only entries that
+name no table; those are visible to all who may read the catalog. `_schema/*` or `_table/*` shows everything. The
+overview never contacts the databases, so for a role that cannot read every table its counts leave out queries
+with `related`.
+
+`_preview` returns exactly the block an agent with the caller's access receives (df-core's
 `?model=semantics` path: every enricher, in priority order).
 
 ### Scoping
@@ -73,14 +88,37 @@ Metric and query filters refer to params as `{name}`. Params named `limit` or `o
 `"required": false` is refused. Values are filled by one rule, shared with the MCP
 daemon: the filter is scanned for quote state; inside a quoted literal (`'{d}'`, `'%{q}%'`) the raw
 value goes in, outside one strings and dates are single-quoted; numbers must be finite, booleans
-`true` or `false`, dates `YYYY-MM-DD[ HH:MM[:SS]]`, and strings may not contain `( ) ' " \` or control characters (nor a comma
+`true` or `false`, dates `YYYY-MM-DD[ HH:MM[:SS]]` and ones that exist, and strings may not contain `( ) ' " \` or control characters (nor a comma
 inside `IN (...)`). The approval dry run fills them with samples by the same rule.
+
+### Running an entry
+
+`POST {service}/_request` with `{"id": 12}`, or with `{"kind": "...", "definition": {...}}` for an entry that is not
+saved, returns the REST request the entry stands for. It reads no table data: send the request yourself, to
+`/api/v2/` + `path`, so your roles, masking, limits and audit apply.
+
+```json
+{"method": "GET", "path": "claims/_table/Appeal%20Letters",
+ "query": {"filter": "outcome = 'upheld'", "limit": 10, "include_count": true}}
+```
+
+`params` (`{"outcome": "upheld"}`) fills the filter by the rule above. `limit` is 1 to 100, 10 by default; a query with
+a lower limit keeps its own. A grouped metric is ordered by its group columns (unless the name of one contains a
+space, which `order` cannot hold). For a metric, `columns` (`[{key, label, aggregate}]`) names the result columns in
+order; `key` is the column's key in each result row (`COUNT_ALL`, `SUM_paid_cents`; lower case from PostgreSQL). Compare
+it ignoring letter case. A row without the key of an aggregate means it was not calculated, for example because Data
+Masking took the column out.
+A term runs when it is mapped to a value or a filter. Anything that cannot run is refused with HTTP 400 and the
+reason: notes and other terms, missing or invalid params, names the schema does not have, and metrics on services
+that do not compute aggregates themselves. `_request` changes nothing, so a role with only `GET` on `system/semantic`
+can send it with the header `X-HTTP-Method: GET`.
 
 ### Notes and examples
 
 - **notes**: caveats the agent must know, rendered as plain sentences. `{text, severity?: info|warning, applies_to?: [{table, field?}]}`.
   Warnings are listed before the metrics; info notes trail the block. A note that names a table the caller
-  cannot see is left out like any other entry. Use them for test rows, misleading view names and sentinel dates.
+  cannot see is left out like any other entry. The line reads `name (tables): text`; a name that only repeats how the
+  text begins is left out, `tables: text`. Use them for test rows, misleading view names and sentinel dates.
 - **examples** on metrics and queries: question phrasings the entry answers, so an agent can match a user's question.
 
 ### What the agent receives
@@ -147,6 +185,6 @@ When the reply stops at its token limit, the complete entries in it are used and
 `"truncated": true` with a `note`; with no complete entry the call fails and names the settings to change.
 
 The LLM is called once, with no automatic retry, and has until 160 seconds after the start of the request to
-answer (the stock nginx site allows 180). A slower model gives a JSON error and nothing is stored: pick fewer
-tables, lower `max_entries` or use a faster model. A proxy in front of DreamFactory needs a read timeout of
+answer (the stock nginx site allows 180). A slower model gives a JSON error that says what to try (fewer tables,
+fewer drafts, a faster model), and nothing is stored. A proxy in front of DreamFactory needs a read timeout of
 at least 180 seconds.

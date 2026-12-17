@@ -53,7 +53,8 @@ final class DryRun
     }
 
     /**
-     * The read requests that exercise an entry.
+     * The read requests that exercise an entry: the one EntryRequest builds, with
+     * sample values and one row.
      *
      * $aggregates: whether the service computes aggregates itself (SQL services do).
      * Elsewhere the MCP daemon reads the columns and computes them, so that read is
@@ -63,40 +64,9 @@ final class DryRun
      */
     public static function requests(string $kind, array $def, bool $aggregates = true): array
     {
-        $params = $def['params'] ?? [];
-        switch ($kind) {
-            case 'query':
-                $q = array_filter([
-                    'fields' => implode(',', $def['fields'] ?? []),
-                    'filter' => self::fill($def['filter'] ?? null, $params),
-                    'order' => $def['order'] ?? null,
-                    'related' => $def['related'] ?? null,
-                ], static fn ($v) => $v !== null && $v !== '');
-                return $q === [] ? [] : [['table' => $def['table'], 'query' => $q + ['limit' => 1]]];
-            case 'metric':
-                $group = $def['group_by'] ?? [];
-                $fields = $group;
-                foreach ($def['aggregates'] ?? [] as $a) {
-                    if ($aggregates) {
-                        $fields[] = "{$a['function']}({$a['field']})";
-                    } elseif ($a['field'] !== '*') {
-                        $fields[] = $a['field'];
-                    }
-                }
-                $q = array_filter([
-                    'fields' => implode(',', array_unique($fields)),
-                    'filter' => self::fill($def['filter'] ?? null, $params),
-                    'group' => $aggregates ? implode(',', $group) : '',
-                ], static fn ($v) => $v !== null && $v !== '');
-                return $q === [] ? [] : [['table' => $def['table'], 'query' => $q + ['limit' => 1]]];
-            case 'term':
-                $map = $def['maps_to'] ?? null;
-                return is_array($map) && !empty($map['filter'])
-                    ? [['table' => $map['table'], 'query' => ['filter' => $map['filter'], 'limit' => 1]]]
-                    : [];
-        }
+        $read = EntryRequest::read($kind, $def, self::fill(...), $aggregates);
 
-        return [];
+        return $read === null || $read['query'] === [] ? [] : [['table' => $read['table'], 'query' => $read['query'] + ['limit' => 1]]];
     }
 
     /**
@@ -135,46 +105,76 @@ final class DryRun
     }
 
     /**
+     * What the schema alone shows to be wrong beyond missing tables and columns
+     * (SchemaCheck), which the service would not refuse: SUM and AVG over dates, and
+     * relationships the table does not have.
+     *
+     * @param callable|null $mayKnow fn (string $relationship): bool; one that fails it counts as one the table does not have
+     * @return string[]
+     * @throws \DreamFactory\Core\Exceptions\ServiceUnavailableException when the database cannot be reached
+     */
+    public static function schemaIssues(object $svc, string $kind, array $def, ?callable $mayKnow = null): array
+    {
+        if ($kind === 'metric') {
+            $schema = SchemaCheck::tableSchema($svc, $def['table']);
+
+            return self::unsummable($def['aggregates'], static fn ($f) => $schema?->getColumn($f, true)?->type);
+        }
+        if ($kind !== 'query' || empty($def['related'])) {
+            return [];
+        }
+        try {
+            $schema = SchemaCheck::tableSchema($svc, $def['table']);
+        } catch (\Throwable $e) {
+            SchemaCheck::failIfUnreachable($svc->getName(), $e->getMessage());
+            $schema = null;
+        }
+        // Database name => the name the API uses: an aliased relationship is returned only under its alias.
+        $known = [];
+        foreach ($schema ? $schema->getRelations(true) : [] as $r) {
+            $name = (string) $r->getName(true);
+            if ($mayKnow === null || $mayKnow($name)) {
+                $known[(string) $r->name] = $name;
+            }
+        }
+        $issues = [];
+        foreach (self::unknownRelated($def['related'], $known) as $name) {
+            $apiName = SchemaCheck::apiName($known, $name);
+            $issues[] = $apiName !== null
+                ? SchemaCheck::missing("relationship $name of {$def['table']}", $apiName)
+                : "related $name is not a relationship of {$def['table']}" . ($known ? ' (known: ' . implode(', ', $known) . ')' : '');
+        }
+
+        return $issues;
+    }
+
+    /** Whether the service computes SUM, COUNT, AVG, MIN and MAX itself, as a `fields` parameter asks for them. */
+    public static function computesAggregates(object $svc): bool
+    {
+        return $svc instanceof \DreamFactory\Core\SqlDb\Services\SqlDb;
+    }
+
+    /** Whether the database folds the names it gives aggregates to lower case. Told from the type, without connecting. */
+    public static function lowersAggregateKeys(object $svc): bool
+    {
+        return $svc instanceof \DreamFactory\Core\SqlDb\Services\PostgreSqlDb
+            || $svc instanceof \DreamFactory\Core\Aws\Services\RedshiftDb;
+    }
+
+    /**
      * @return string[] what the service rejected, empty when every request ran
      * @throws NotCheckable when the current role's limits, not the entry, stopped a request
      * @throws \DreamFactory\Core\Exceptions\ServiceUnavailableException when the database cannot be reached
      */
     public static function issues(string $service, string $kind, array $def): array
     {
-        $issues = [];
         $svc = ServiceManager::getService($service);
-        if ($kind === 'metric') {
-            $schema = SchemaCheck::tableSchema($svc, $def['table']);
-            $issues = self::unsummable($def['aggregates'], static fn ($f) => $schema?->getColumn($f, true)?->type);
-            if ($issues !== []) {
-                return $issues;
-            }
-        }
-        if ($kind === 'query' && !empty($def['related'])) {
-            try {
-                $schema = SchemaCheck::tableSchema($svc, $def['table']);
-            } catch (\Throwable $e) {
-                SchemaCheck::failIfUnreachable($service, $e->getMessage());
-                $schema = null;
-            }
-            // Database name => the name the API uses: an aliased relationship is returned only under its alias.
-            $known = [];
-            foreach ($schema ? $schema->getRelations(true) : [] as $r) {
-                $known[(string) $r->name] = (string) $r->getName(true);
-            }
-            foreach (self::unknownRelated($def['related'], $known) as $name) {
-                $apiName = SchemaCheck::apiName($known, $name);
-                $issues[] = $apiName !== null
-                    ? SchemaCheck::missing("relationship $name of {$def['table']}", $apiName)
-                    : "related $name is not a relationship of {$def['table']}" . ($known ? ' (known: ' . implode(', ', $known) . ')' : '');
-            }
-            if ($issues !== []) {
-                return $issues;
-            }
+        $issues = self::schemaIssues($svc, $kind, $def);
+        if ($issues !== []) {
+            return $issues;
         }
         $filtersOf = static fn (string $table) => Session::getServiceFilters(Verbs::GET, $service, '_table/' . $table);
-        $sql = $svc instanceof \DreamFactory\Core\SqlDb\Services\SqlDb;
-        foreach (self::requests($kind, $def, $sql) as $r) {
+        foreach (self::requests($kind, $def, self::computesAggregates($svc)) as $r) {
             $status = 200;
             $message = '';
             try {

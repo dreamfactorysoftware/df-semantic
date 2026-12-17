@@ -53,7 +53,8 @@ class DryRunTest extends TestCase
 
         $grouped = $def + ['group_by' => ['status', 'region'], 'filter' => 'created > {since}', 'params' => [['name' => 'since', 'type' => 'date']]];
         $this->assertSame(
-            [['table' => 'orders', 'query' => ['fields' => 'status,region,SUM(Unit Price),COUNT(*)', 'filter' => "created > '2000-01-01'", 'group' => 'status,region', 'limit' => 1]]],
+            [['table' => 'orders', 'query' => ['fields' => 'status,region,SUM(Unit Price),COUNT(*)', 'filter' => "created > '2000-01-01'", 'group' => 'status,region',
+                'order' => 'status,region', 'limit' => 1]]],
             DryRun::requests('metric', $grouped)
         );
         $this->assertSame(

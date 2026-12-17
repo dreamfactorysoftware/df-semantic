@@ -79,6 +79,14 @@ class PlaceholdersTest extends TestCase
         self::rejected('(dept_no = {d})', 'd', 'string', ['d001']);
     }
 
+    public function testADateMustExist(): void
+    {
+        $this->assertSame("(d > '2024-02-29 23:59:59')", self::fill('(d > {t})', 't', 'date', '2024-02-29 23:59:59'));
+        foreach (['2025-13-45', '2025-02-29', '2025-00-10', '2025-04-31', '0000-01-01', '2025-01-01 24:00', '2025-01-01 10:60', '2025-01-01T10:30:61'] as $v) {
+            $this->assertSame('param t must be a date (YYYY-MM-DD, optionally with HH:MM[:SS])', self::rejected('(d > {t})', 't', 'date', $v), $v);
+        }
+    }
+
     public function testQuotesAreNotDoubled(): void
     {
         $out = self::fill("(a = '{d}') and (b = {d})", 'd', 'string', 'v');

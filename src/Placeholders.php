@@ -17,7 +17,7 @@ namespace DreamFactory\Core\Semantic;
  *   outside one, strings and dates are wrapped in single quotes.
  * - integer / number: finite numbers only, written as JavaScript writes them.
  * - boolean: true / false, as a boolean or as that text.
- * - date: YYYY-MM-DD with an optional time (HH:MM[:SS]).
+ * - date: YYYY-MM-DD with an optional time (HH:MM[:SS]), a day and time that exist.
  * - string (and untyped): no ( ) ' " \ or control characters.
  * - inside an IN (...) list: no comma either.
  * - a missing, null or empty value is an error.
@@ -25,7 +25,7 @@ namespace DreamFactory\Core\Semantic;
  */
 final class Placeholders
 {
-    private const DATE = '/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?\z/';
+    private const DATE = '/^(\d{4})-(\d{2})-(\d{2})([ T]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?)?\z/';
 
     /**
      * @param array<int, array<string, mixed>> $params declared params (name, type)
@@ -101,7 +101,7 @@ final class Placeholders
                 }
                 return $b;
             case 'date':
-                if (!is_string($v) || !preg_match(self::DATE, $v)) {
+                if (!is_string($v) || !preg_match(self::DATE, $v, $d) || !checkdate((int) $d[2], (int) $d[3], (int) $d[1])) {
                     $errors[] = "param $name must be a date (YYYY-MM-DD, optionally with HH:MM[:SS])";
                     return '';
                 }

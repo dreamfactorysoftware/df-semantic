@@ -173,6 +173,14 @@ class DrafterTest extends TestCase
         $this->assertSame(['über', 'öl'], array_column($r['rejected'], 'name'));
     }
 
+    public function testTimeoutAdviceNamesOnlyWhatCanHelp(): void
+    {
+        $this->assertSame('Try fewer tables, fewer drafts or a faster model.', Drafter::timeoutAdvice(5, 40));
+        $this->assertSame('Try fewer drafts or a faster model.', Drafter::timeoutAdvice(1, 11));
+        $this->assertSame('Try fewer tables or a faster model.', Drafter::timeoutAdvice(2, 10));
+        $this->assertSame('Try a faster model.', Drafter::timeoutAdvice(1, 3));
+    }
+
     public function testTheConfidenceRemarkCanBeTakenOffAgain(): void
     {
         $this->assertSame('Total paid. (AI draft, confidence 0.9)', Drafter::withConfidence('Total paid.', 0.9));
@@ -181,5 +189,27 @@ class DrafterTest extends TestCase
         $this->assertNull(Drafter::withoutConfidence(Drafter::withConfidence(null, 1.0)));
         $this->assertNull(Drafter::withoutConfidence(null));
         $this->assertSame('An (AI draft, confidence 0.9) inside stays.', Drafter::withoutConfidence('An (AI draft, confidence 0.9) inside stays.'));
+    }
+
+    public function testTextWrittenBesideTheDefinitionIsMovedIntoIt(): void
+    {
+        $r = Drafter::screen([
+            ['kind' => 'term', 'name' => 'a', 'description' => 'What it is', 'definition' => []],
+            ['kind' => 'note', 'name' => 'b', 'text' => 'Mind this', 'description' => 'Kept', 'definition' => ['severity' => 'info']],
+            ['kind' => 'term', 'name' => 'c', 'description' => 'Extra', 'definition' => ['meaning' => 'Own']],
+            ['kind' => 'term', 'name' => 'd', 'definition' => []],
+        ], self::columnsOf(), []);
+        $this->assertSame(['What it is', null], [$r['accepted'][0]['definition']['meaning'], $r['accepted'][0]['description']]);
+        $this->assertSame(['Mind this', 'Kept'], [$r['accepted'][1]['definition']['text'], $r['accepted'][1]['description']]);
+        $this->assertSame(['Own', 'Extra'], [$r['accepted'][2]['definition']['meaning'], $r['accepted'][2]['description']]);
+        $this->assertSame(['d'], array_column($r['rejected'], 'name'));
+    }
+
+    public function testRelationshipsWrittenAsAListAreAccepted(): void
+    {
+        $query = static fn ($related) => ['kind' => 'query', 'name' => 'q' . json_encode($related), 'definition' => ['question' => 'Which?', 'table' => 'orders', 'related' => $related]];
+        $r = Drafter::screen([$query(['a_by_id', 'b_by_id']), $query([]), $query([['x']])], static fn () => ['id'], []);
+        $this->assertSame(['a_by_id,b_by_id', null], [$r['accepted'][0]['definition']['related'], $r['accepted'][1]['definition']['related'] ?? null]);
+        $this->assertCount(1, $r['rejected']);
     }
 }

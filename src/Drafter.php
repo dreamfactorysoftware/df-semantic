@@ -60,7 +60,7 @@ Rules:
 - Give a term its maps_to and a note its applies_to whenever it is about particular tables: an entry that names no table is
   shown only to callers who can read every table. Leave out keys that have no value.
 - Prefer a few precise entries over many vague ones. At most {$maxEntries} entries.
-- Names are short business words. Never reuse an existing entry name.
+- Names are short business words with spaces, such as "active members", not camelCase or snake_case. Never reuse an existing entry name.
 - Use table and column names exactly as given. Only reference tables and columns that exist in the model.
 - Give each entry a confidence between 0 and 1 and a one-sentence description.
 
@@ -223,6 +223,19 @@ TXT;
         return $entries;
     }
 
+    /**
+     * What to try after a draft ran out of time, leaving out what cannot help.
+     *
+     * @param int $tables how many tables were sent to the model
+     */
+    public static function timeoutAdvice(int $tables, int $maxEntries): string
+    {
+        $try = array_filter([$tables > 1 ? 'fewer tables' : '', $maxEntries > 10 ? 'fewer drafts' : '', 'a faster model']);
+        $last = array_pop($try);
+
+        return 'Try ' . ($try === [] ? '' : implode(', ', $try) . ' or ') . "$last.";
+    }
+
     /** The remark a stored draft's description ends with, for the admin who reviews it. */
     public static function withConfidence(?string $description, ?float $confidence): ?string
     {
@@ -268,6 +281,12 @@ TXT;
                 $reject('an entry with this kind and name already exists');
                 continue;
             }
+            $e = self::misplacedText($kind, $e);
+            // Models often write the relationships as a list.
+            $related = $e['definition']['related'] ?? null;
+            if (is_array($related) && array_filter($related, 'is_string') === $related) {
+                $e['definition']['related'] = implode(',', $related);
+            }
             try {
                 $def = Definition::normalize($kind, $e['definition'] ?? null);
             } catch (InvalidDefinition $ex) {
@@ -293,5 +312,30 @@ TXT;
         }
 
         return ['accepted' => $accepted, 'rejected' => $rejected];
+    }
+
+    /**
+     * Smaller models often write the one sentence an entry is about next to the
+     * definition instead of in it. Move it there rather than reject the entry.
+     *
+     * @param array<string, mixed> $e
+     * @return array<string, mixed>
+     */
+    private static function misplacedText(string $kind, array $e): array
+    {
+        $key = ['term' => 'meaning', 'query' => 'question', 'note' => 'text'][$kind] ?? null;
+        $def = $e['definition'] ?? [];
+        if ($key === null || !is_array($def) || isset($def[$key])) {
+            return $e;
+        }
+        foreach ([$key, 'description'] as $from) {
+            if (is_string($e[$from] ?? null) && trim($e[$from]) !== '') {
+                $e['definition'] = [$key => $e[$from]] + $def;
+                unset($e[$from]);
+                break;
+            }
+        }
+
+        return $e;
     }
 }
