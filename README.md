@@ -43,10 +43,13 @@ relationships are looked up, then the service runs the request an agent would se
 query or term with its fields, filter, order and related, a metric with its aggregates and grouping.
 What the service refuses cannot be approved, nor can SUM or AVG over a date, time or binary column.
 (On services that do not compute aggregates themselves, the read behind the metric is tried instead.)
+The request runs with the caller's own access: an entry on a table the caller cannot `GET` through
+`_table` is reported as `not checked` and is not created or approved by that caller; a user who can read
+the table (or a sysadmin) creates or approves it.
 
 `_validate` returns `{checked, stale, unchecked}`. Entries that no longer match become `stale`. When the
 database cannot be reached the call fails with HTTP 503 and no status changes. Entries the caller's role
-cannot try out (a `related` table it cannot read, or a record filter that gets in the way) keep their status and are listed under
+cannot try out (a table or `related` table it cannot read, or a record filter that gets in the way) keep their status and are listed under
 `unchecked`; run `_validate` as an administrator to check them.
 
 ### Access

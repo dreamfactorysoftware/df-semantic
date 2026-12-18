@@ -452,7 +452,11 @@ class SemanticResource extends BaseRestResource
         $name = $this->name($r['name'] ?? '', "resource[$i]");
         $description = $this->description($r['description'] ?? null, "resource[$i]");
         $def = $this->normalized($kind, $r['definition'] ?? null, "resource[$i]");
-        $issues = $this->problemsOnWrite($svc, $kind, $def);
+        try {
+            $issues = $this->problemsOnWrite($svc, $kind, $def);
+        } catch (NotCheckable $ex) {
+            throw new NotCheckable("resource[$i] ($name): " . $ex->getMessage());
+        }
         if ($issues !== []) {
             throw new BadRequestException("resource[$i] ($name): " . implode('; ', $issues));
         }

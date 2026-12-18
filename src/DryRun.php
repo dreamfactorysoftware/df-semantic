@@ -13,7 +13,8 @@ use DreamFactory\Core\Utility\Session;
  * request an agent would send (a metric with its aggregates and grouping; a
  * query or term with its fields, filter, order and related) with limit 1, and
  * whatever it rejects becomes an issue. {param} placeholders are filled with
- * harmless samples of their declared type first.
+ * harmless samples of their declared type first. Everything runs with the
+ * caller's own access: an entry on a table the caller cannot read is not checked.
  */
 final class DryRun
 {
@@ -162,12 +163,54 @@ final class DryRun
     }
 
     /**
+     * Tables the dry run reads for this entry: the table of its request, and a
+     * metric's or query's table when its schema is looked up.
+     *
+     * @return string[]
+     */
+    public static function tables(string $kind, array $def): array
+    {
+        $tables = array_column(self::requests($kind, $def), 'table');
+        if ($kind === 'metric' || ($kind === 'query' && !empty($def['related']))) {
+            $tables[] = $def['table'];
+        }
+
+        return array_values(array_unique(array_map('strval', $tables)));
+    }
+
+    /**
+     * Tables the dry run would read that this session may not GET through
+     * _table. $canRead (service, table) => bool defaults to the session's role.
+     *
+     * @return string[]
+     */
+    public static function unreadable(string $service, string $kind, array $def, ?callable $canRead = null): array
+    {
+        $canRead ??= static fn (string $s, string $t): bool => Session::isSysAdmin()
+            || (bool) Session::checkServicePermission(Verbs::GET, $s, '_table/' . $t, Session::getRequestor(), false);
+
+        return array_values(array_filter(self::tables($kind, $def), static fn ($t) => !$canRead($service, $t)));
+    }
+
+    public static function notCheckable(string $service, array $tables): string
+    {
+        $list = implode(', ', array_map(static fn ($t) => "_table/$t", $tables));
+
+        return "not checked: the entry reads $list of $service, which needs GET access to "
+            . (count($tables) === 1 ? 'that resource' : 'those resources') . ' in this role';
+    }
+
+    /**
      * @return string[] what the service rejected, empty when every request ran
      * @throws NotCheckable when the current role's limits, not the entry, stopped a request
      * @throws \DreamFactory\Core\Exceptions\ServiceUnavailableException when the database cannot be reached
      */
     public static function issues(string $service, string $kind, array $def): array
     {
+        $unreadable = self::unreadable($service, $kind, $def);
+        if ($unreadable !== []) {
+            throw new NotCheckable(self::notCheckable($service, $unreadable));
+        }
         $svc = ServiceManager::getService($service);
         $issues = self::schemaIssues($svc, $kind, $def);
         if ($issues !== []) {
@@ -181,7 +224,7 @@ final class DryRun
                 // An inner request with no content of its own reads the OUTER HTTP request body,
                 // so during a batch create ({resource:[...]}) this read became "retrieve these
                 // records". An empty resource list is content that unwraps to no records.
-                $response = ServiceManager::handleRequest($service, Verbs::GET, '_table/' . $r['table'], $r['query'], [], ['resource' => []], null, false);
+                $response = ServiceManager::handleRequest($service, Verbs::GET, '_table/' . $r['table'], $r['query'], [], ['resource' => []]);
                 $status = method_exists($response, 'getStatusCode') ? (int) $response->getStatusCode() : 200;
                 if ($status >= 400) {
                     // df-core escapes error messages for HTML; stored and returned reasons are plain text.

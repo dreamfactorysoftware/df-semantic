@@ -97,4 +97,37 @@ class DryRunTest extends TestCase
         $this->assertTrue(DryRun::readsFiltered('query', $query + ['related' => '*'], $related, $filters));
         $this->assertTrue(DryRun::readsFiltered('metric', ['table' => 'orders', 'aggregates' => [['function' => 'COUNT', 'field' => '*']]], $related, $filters));
     }
+
+    public function testTablesListsWhatTheDryRunReads(): void
+    {
+        $this->assertSame([], DryRun::tables('query', ['question' => 'q', 'table' => 'orders']));
+        $this->assertSame(['orders'], DryRun::tables('query', ['question' => 'q', 'table' => 'orders', 'order' => 'id desc']));
+        $this->assertSame(['orders'], DryRun::tables('query', ['question' => 'q', 'table' => 'orders', 'related' => 'customers_by_customer_id']));
+        $this->assertSame(['orders'], DryRun::tables('metric', ['table' => 'orders', 'aggregates' => [['function' => 'SUM', 'field' => 'total']]]));
+        $this->assertSame(['order_status'], DryRun::tables('term', ['meaning' => 'm', 'maps_to' => ['table' => 'order_status', 'filter' => "code = 'P'"]]));
+        $this->assertSame([], DryRun::tables('note', ['text' => 'n']));
+    }
+
+    public function testUnreadableUsesTheCallersTableAccess(): void
+    {
+        $def = ['question' => 'q', 'table' => 'orders', 'filter' => 'total > 0'];
+        $asked = [];
+        $readsNothing = static function (string $s, string $t) use (&$asked): bool {
+            $asked[] = "$s/$t";
+            return false;
+        };
+        $this->assertSame(['orders'], DryRun::unreadable('db', 'query', $def, $readsNothing));
+        $this->assertSame(['db/orders'], $asked);
+        $this->assertSame([], DryRun::unreadable('db', 'query', $def, static fn () => true));
+        $this->assertSame([], DryRun::unreadable('db', 'query', ['question' => 'q', 'table' => 'orders'], $readsNothing), 'nothing to run, nothing to read');
+    }
+
+    public function testNotCheckableNamesTheResourcesToGrant(): void
+    {
+        $this->assertSame(
+            'not checked: the entry reads _table/orders of db, which needs GET access to that resource in this role',
+            DryRun::notCheckable('db', ['orders'])
+        );
+        $this->assertStringContainsString('_table/a, _table/b of db', DryRun::notCheckable('db', ['a', 'b']));
+    }
 }
