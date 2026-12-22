@@ -3,7 +3,9 @@
 namespace DreamFactory\Core\Semantic;
 
 use DreamFactory\Core\Contracts\DataModelEnricherInterface;
+use DreamFactory\Core\Events\ServiceDeletedEvent;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
+use DreamFactory\Core\Semantic\Models\SemanticEntry;
 use DreamFactory\Core\Semantic\Resources\SemanticResource;
 use DreamFactory\Core\System\Components\SystemResourceManager;
 use DreamFactory\Core\System\Components\SystemResourceType;
@@ -33,5 +35,11 @@ class ServiceProvider extends \Illuminate\Support\ServiceProvider
     public function boot(): void
     {
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
+
+        // The foreign key cascades too, but a SQLite system database may run without
+        // foreign key enforcement.
+        $this->app['events']->listen(ServiceDeletedEvent::class, static function ($event): void {
+            SemanticEntry::where('service_id', (int) $event->service->getKey())->delete();
+        });
     }
 }

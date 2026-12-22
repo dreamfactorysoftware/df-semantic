@@ -1,7 +1,7 @@
 #!/bin/bash
 # End-to-end test for df-semantic against a running DreamFactory (docker compose stack).
 # Uses the demo SQLite service `db` (customers, orders, ...). Creates and removes its own
-# entries, temporary roles/apps/AI connection, and a throwaway sysadmin; never touches other data.
+# entries, temporary roles/apps/services, and a throwaway sysadmin; never touches other data.
 #   bash semantic-itest.sh            (run on the docker host)
 #
 # Environment (defaults are the dfdev layout):
@@ -95,6 +95,46 @@ P=$(api "$B/api/v2/system/semantic/db/_preview")
 chk 'any(m["name"]=="itest revenue" for m in J["semantics"]["metrics"])' "_preview shows approved metric" "$P"
 same "$P" "$(sem "${A[@]}")" "_preview is exactly ?model=semantics (admin)"
 
+echo "== overview"
+# One database without entries and one that is switched off; neither is ever connected to.
+for n in empty off; do api -X DELETE "$B/api/v2/system/service?filter=name%3Dsemantic_itest_$n" >/dev/null 2>&1; done
+DBS=$(api -X POST "$B/api/v2/system/service?fields=id" -d '{"resource":[{"name":"semantic_itest_empty","label":"itest empty","type":"mysql","is_active":true,"config":{"host":"127.0.0.1","port":1,"database":"x","username":"x","password":"x"}},{"name":"semantic_itest_off","label":"itest off","type":"mysql","is_active":false,"config":{"host":"127.0.0.1","port":1,"database":"x","username":"x","password":"x"}}]}' | python3 -c 'import sys,json;print(" ".join(str(r["id"]) for r in json.load(sys.stdin)["resource"]))')
+O=$(api "$B/api/v2/system/semantic")
+chk '[r for r in J["resource"] if r["service"]=="db"][0]["counts"]["metric"]["approved"]>=1 and [r for r in J["resource"] if r["service"]=="db"][0]["type"] and "semantic_itest_empty" not in [r["service"] for r in J["resource"]]' "lists the services that have entries" "$O"
+O=$(api "$B/api/v2/system/semantic?all=true")
+chk '[r for r in J["resource"] if r["service"]=="semantic_itest_empty"]==[{"service":"semantic_itest_empty","label":"itest empty","type":"mysql","counts":{}}] and all(isinstance(r["counts"],dict) for r in J["resource"])' "all=true adds a database without entries, counts {}" "$O"
+chk 'not {"semantic_itest_off","system","files","user"} & {r["service"] for r in J["resource"]} and [r for r in J["resource"] if r["service"]=="db"][0]["counts"]["metric"]["approved"]>=1' "all=true leaves out inactive databases and other services" "$O"
+for id in $DBS; do api -X DELETE "$B/api/v2/system/service/$id" >/dev/null; done
+
+echo "== _request builds what an entry runs"
+req(){ code -X POST "$B/api/v2/system/semantic/db/_request" -d "$1"; }
+# Send a built request as the caller (default: the admin session).
+send(){ local u; u=$(python3 -c 'import json,sys,urllib.parse as p; r=json.loads(sys.argv[1]); print(r["path"]+"?"+p.urlencode({k:str(v).lower() if isinstance(v,bool) else v for k,v in r["query"].items()}))' "$1"); shift; if [ $# -eq 0 ]; then api "$B/api/v2/$u"; else curl -s "$@" "$B/api/v2/$u"; fi; }
+refused(){ c=$(req "$1"); [ "$c" = 400 ] && grep -qF "$2" /tmp/si_body && ok "$3 (400)" || bad "$3" "$c $(head -c 300 /tmp/si_body)"; }
+req "{\"id\":$METRIC_ID,\"params\":{\"excluded\":\"cancelled\"}}" >/dev/null; R=$(cat /tmp/si_body)
+chk 'J["method"]=="GET" and J["path"]=="db/_table/orders" and J["query"]["fields"]=="SUM(total_amount)" and J["query"]["filter"]=="status != \u0027cancelled\u0027" and J["query"]["limit"]==10 and [{**c,"key":c["key"].lower()} for c in J["columns"]]==[{"key":"sum_total_amount","label":"revenue","aggregate":True}]' "metric: aggregates, filled filter, named columns" "$R"
+chk 'len(J["resource"])==1 and float(list(J["resource"][0].values())[0])>0' "the metric's request runs" "$(send "$R")"
+KEY1=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["columns"][0]["key"])')
+chk 'list(J["resource"][0])==["'"$KEY1"'"]' "the result column has the announced key ($KEY1)" "$(send "$R")"
+req '{"kind":"metric","definition":{"table":"orders","aggregates":[{"function":"COUNT","field":"*"}],"group_by":["status"]}}' >/dev/null; R=$(cat /tmp/si_body)
+chk 'J["query"]["order"]=="status"' "a grouped metric is ordered by its groups" "$R"
+chk 'len(J["resource"])>1 and [r["status"] for r in J["resource"]]==sorted(r["status"] for r in J["resource"])' "and its rows come in that order" "$(send "$R")"
+req "{\"id\":$TERM_ID,\"limit\":3}" >/dev/null; R=$(cat /tmp/si_body)
+chk 'J["query"]=={"filter":"status = \u0027shipped\u0027","limit":3,"include_count":True} and "columns" not in J' "term: its value as a filter" "$R"
+chk '0<len(J["resource"])<=3 and J["meta"]["count"]>=1 and all(r["status"]=="shipped" for r in J["resource"])' "the term's request runs and counts" "$(send "$R")"
+req '{"kind":"query","definition":{"question":"q","table":"orders","fields":["id","status"],"order":"id desc","limit":2},"limit":50}' >/dev/null; R=$(cat /tmp/si_body)
+chk 'J["query"]=={"fields":"id,status","order":"id desc","limit":2,"include_count":True}' "unsaved query: built, the lower limit wins" "$R"
+chk 'len(J["resource"])==2 and set(J["resource"][0])=={"id","status"}' "the query's request runs" "$(send "$R")"
+refused "{\"id\":$METRIC_ID}" "param excluded needs a value" "missing param named"
+refused "{\"id\":$METRIC_ID,\"params\":{\"excluded\":\"x') or (1=1\"}}" "param excluded must not contain" "a value that breaks out of its quotes refused"
+refused '{"kind":"query","definition":{"question":"q","table":"orders","filter":"id > {d}","params":[{"name":"d","type":"date"}]},"params":{"d":"2025-13-45"}}' "param d must be a date" "a date that does not exist refused"
+refused '{"kind":"metric","definition":{"table":"orders","aggregates":[{"function":"SUM","field":"amount"}]}}' "column orders.amount does not exist" "unknown column refused"
+refused '{"kind":"metric","definition":{"table":"orders"}}' "aggregates needs at least one" "bad definition refused"
+refused '{"kind":"note","definition":{"text":"x"}}' "A note has nothing to run" "note refused"
+refused '{"kind":"term","definition":{"meaning":"m","maps_to":{"table":"orders","field":"status"}}}' "mapped to a value or a filter" "term without a value or filter refused"
+refused "{\"id\":$TERM_ID,\"limit\":101}" "limit must be 1..100" "limit over 100 refused"
+refused '{}' "Send the id of an entry" "empty body refused"
+
 echo "== role scoping: a key that can read only customers"
 DBID=$(php /tmp/mq.php "SELECT id FROM service WHERE name='db'")
 ROLE=$(api -X POST "$B/api/v2/system/role?fields=id" -d "{\"resource\":[{\"name\":\"semantic_itest_role\",\"is_active\":true,\"role_service_access_by_role_id\":[{\"service_id\":$DBID,\"component\":\"_spec\",\"verb_mask\":1,\"requestor_mask\":1},{\"service_id\":$DBID,\"component\":\"_table/customers\",\"verb_mask\":1,\"requestor_mask\":1}]}]}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["resource"][0]["id"])')
@@ -127,18 +167,52 @@ BASE='{"service_id":'$DBID',"component":"_spec","verb_mask":1,"requestor_mask":1
 RA=$(role semantic_itest_ra "[$SEMALL,$BASE]"); read AA KA <<<"$(appkey semantic_itest_aa $RA)"
 RB=$(role semantic_itest_rb "[$SEMALL,$BASE,{\"service_id\":$DBID,\"component\":\"_schema\",\"verb_mask\":1,\"requestor_mask\":1}]"); read AB KB <<<"$(appkey semantic_itest_ab $RB)"
 RC=$(role semantic_itest_rc "[$SEMALL,$BASE,{\"service_id\":$DBID,\"component\":\"_schema\",\"verb_mask\":9,\"requestor_mask\":1}]"); read AC KC <<<"$(appkey semantic_itest_ac $RC)"
+RD=$(role semantic_itest_rd "[${SEMALL/mask\":31/mask\":1},$BASE,{\"service_id\":$DBID,\"component\":\"_schema\",\"verb_mask\":1,\"requestor_mask\":1}]"); read AD KD <<<"$(appkey semantic_itest_ad $RD)"
 kc(){ local k=$1; shift; curl -s -o /tmp/si_body -w '%{http_code}' -H "X-DreamFactory-API-Key: $k" -H "Content-Type: application/json" "$@"; }
 c=$(kc $KA "$B/api/v2/system/semantic/db"); [ "$c" = 403 ] && ok "system/semantic alone does not open db's catalog (403)" || bad "catalog read needs db access" "$c $(head -c 300 /tmp/si_body)"
 c=$(kc $KA "$B/api/v2/system/semantic"); [ "$c" = 200 ] && ! grep -q '"service":"db"' /tmp/si_body && ok "overview leaves out services the role cannot read" || bad "overview filtered" "$c $(head -c 300 /tmp/si_body)"
 c=$(kc $KB "$B/api/v2/system/semantic/db"); [ "$c" = 200 ] && ok "GET on db _schema opens the catalog for reading" || bad "catalog read with _schema GET" "$c $(head -c 300 /tmp/si_body)"
+c=$(kc $KA -X POST "$B/api/v2/system/semantic/db/_request" -d "{\"id\":$QUERY_ID}"); [ "$c" = 403 ] && ok "_request needs read access to db (403)" || bad "_request needs read access" "$c $(head -c 300 /tmp/si_body)"
+c=$(kc $KB -X POST "$B/api/v2/system/semantic/db/_request" -d "{\"id\":$QUERY_ID,\"params\":{\"email\":\"a@b.c\"}}"); [ "$c" = 200 ] && ok "_request needs no more than read access" || bad "_request with _schema GET" "$c $(head -c 300 /tmp/si_body)"
+echo "== entries on tables the role cannot read (it reads customers, not orders)"
+QC=$(echo $SCOPED | cut -d' ' -f3)
+asb(){ kc $KB "$@" >/dev/null; cat /tmp/si_body; }
+L=$(asb "$B/api/v2/system/semantic/db"); echo "$L" > /tmp/si_list
+chk '{e["name"] for e in J["resource"] if e["name"].startswith("itest ")}=={"itest customer by email","itest global note","itest wide note"}' "the list has only entries on readable tables, or on none" "$L"
+X=$(asb "$B/api/v2/system/semantic/db/_export")
+chk '{e["name"] for e in J["entries"] if e["name"].startswith("itest ")}=={"itest customer by email","itest global note","itest wide note"}' "so does the export" "$X"
+O=$(asb "$B/api/v2/system/semantic")
+chk '{k:sum(v.values()) for k,v in [r for r in J["resource"] if r["service"]=="db"][0]["counts"].items()}=={k:sum(1 for e in json.loads(open("/tmp/si_list").read())["resource"] if e["kind"]==k) for k in {e["kind"] for e in json.loads(open("/tmp/si_list").read())["resource"]}}' "and the counts match the list" "$O"
+for p in "GET $METRIC_ID" "GET $QC" "PATCH $METRIC_ID" "DELETE $METRIC_ID" "POST $METRIC_ID/approve"; do
+  c=$(kc $KC -X ${p%% *} "$B/api/v2/system/semantic/db/${p#* }" -d '{"description":"by role"}'); [ "$c" = 404 ] && ok "${p%% *} on a hidden entry: not found" || bad "${p%% *} on a hidden entry" "$c $(head -c 300 /tmp/si_body)"
+done
+c=$(kc $KB -X POST "$B/api/v2/system/semantic/db/_request" -d "{\"id\":$METRIC_ID}"); [ "$c" = 404 ] && ok "_request by id of a hidden entry: not found" || bad "_request by id of a hidden entry" "$c $(head -c 300 /tmp/si_body)"
+for t in orders nosuch; do
+  c=$(kc $KB -X POST "$B/api/v2/system/semantic/db/_request" -d "{\"kind\":\"query\",\"definition\":{\"question\":\"q\",\"table\":\"$t\",\"fields\":[\"nope\"],\"related\":\"nope\"}}")
+  chk 'J["error"]["message"]=="table '$t' does not exist"' "_request on table $t: does not exist, and no more" "$(cat /tmp/si_body)"
+done
+c=$(kc $KB -X POST "$B/api/v2/system/semantic/db/_request" -d "{\"kind\":\"query\",\"definition\":{\"question\":\"q\",\"table\":\"customers\",\"related\":\"$REL\"}}")
+[ "$c" = 400 ] && grep -q "related $REL is not a relationship of customers" /tmp/si_body && ! grep -q "known:.*$REL" /tmp/si_body && ok "nor does _request know a relationship to a hidden table" || bad "relationship to a hidden table" "$c $(head -c 300 /tmp/si_body)"
+c=$(kc $KC -X POST "$B/api/v2/system/semantic/db/_import" -d '{"entries":[{"kind":"metric","name":"itest revenue","definition":{"table":"customers","aggregates":[{"function":"COUNT","field":"*"}]}},{"kind":"term","name":"itest role import","definition":{"meaning":"m","maps_to":{"table":"customers"}}}]}')
+chk 'J["created"]==1 and J["updated"]==0 and [f["name"] for f in J["failed"]]==["itest revenue"]' "_import leaves a hidden entry alone and stores the others" "$(cat /tmp/si_body)"
+c=$(kc $KC -X POST "$B/api/v2/system/semantic/db/_validate"); [ "$c" = 200 ] && ! grep -q "itest revenue" /tmp/si_body && ok "_validate works for the role and names no hidden entry" || bad "_validate by role" "$c $(head -c 300 /tmp/si_body)"
+RF=$(role semantic_itest_rf "[$SEMALL,{\"service_id\":$DBID,\"component\":\"_table/*\",\"verb_mask\":1,\"requestor_mask\":1}]"); read AF KF <<<"$(appkey semantic_itest_af $RF)"
+c=$(kc $KF "$B/api/v2/system/semantic/db"); L=$(cat /tmp/si_body); D=$(api "$B/api/v2/system/semantic/db")
+python3 -c 'import json,sys; a,b=[[e["id"] for e in json.loads(x)["resource"]] for x in sys.argv[1:]]; sys.exit(0 if a and a==b else 1)' "$L" "$D" && ok "_table/* sees every entry, as an administrator does" || bad "_table/* sees every entry" "$c ${L:0:200}"
+api -X DELETE "$B/api/v2/system/app/$AF" >/dev/null; api -X DELETE "$B/api/v2/system/role/$RF" >/dev/null
+c=$(kc $KD -X POST "$B/api/v2/system/semantic/db/_request" -H 'X-HTTP-Method: GET' -d '{"kind":"query","definition":{"question":"q","table":"customers"}}'); [ "$c" = 200 ] && ok "_request as X-HTTP-Method: GET with only GET on system/semantic" || bad "_request with only GET" "$c $(head -c 300 /tmp/si_body)"
+c=$(kc $KA "$B/api/v2/system/semantic?all=true"); [ "$c" = 200 ] && ! grep -q '"service":"db"' /tmp/si_body && ok "all=true leaves out databases the role cannot read" || bad "all=true filtered" "$c $(head -c 300 /tmp/si_body)"
 c=$(kc $KB -X POST "$B/api/v2/system/semantic/db" -d '{"kind":"term","name":"itest by role","definition":{"meaning":"m"}}'); [ "$c" = 403 ] && ok "writing needs PATCH on db _schema (403)" || bad "catalog write needs _schema PATCH" "$c $(head -c 300 /tmp/si_body)"
 c=$(kc $KC -X POST "$B/api/v2/system/semantic/db" -d '{"kind":"term","name":"itest by role","definition":{"meaning":"m"}}'); [ "$c" = 200 ] && ok "PATCH on db _schema allows writing" || bad "catalog write with _schema PATCH" "$c $(head -c 300 /tmp/si_body)"
+BYROLE=$(python3 -c 'import json;print(json.load(open("/tmp/si_body"))["resource"][0]["id"])' 2>/dev/null); [ -n "$BYROLE" ] && api -X DELETE "$B/api/v2/system/semantic/db/$BYROLE" >/dev/null
+c=$(kc $KC -X POST "$B/api/v2/system/semantic/db" -d '{"kind":"query","name":"itest role orders","definition":{"question":"q","table":"orders","order":"id desc"}}'); [ "$c" = 400 ] && grep -q 'not checked' /tmp/si_body && ok "dry run uses the author's own table access (orders not readable: not checked)" || bad "dry run with the author's access" "$c $(head -c 300 /tmp/si_body)"
+c=$(kc $KC -X POST "$B/api/v2/system/semantic/db" -d '{"kind":"query","name":"itest role customers","definition":{"question":"q","table":"customers","order":"id desc"}}'); [ "$c" = 200 ] && ok "dry run passes on a table the author reads" || bad "dry run on a readable table" "$c $(head -c 300 /tmp/si_body)"
 BYROLE=$(python3 -c 'import json;print(json.load(open("/tmp/si_body"))["resource"][0]["id"])' 2>/dev/null); [ -n "$BYROLE" ] && api -X DELETE "$B/api/v2/system/semantic/db/$BYROLE" >/dev/null
 P=$(curl -s -H "X-DreamFactory-API-Key: $KB" "$B/api/v2/system/semantic/db/_preview")
 chk '"itest-global-secret" not in json.dumps(J) and not any(m.get("name","").startswith("itest") for m in (J.get("semantics") or {}).get("metrics",[]))' "_preview is scoped to the caller" "$P"
 same "$P" "$(sem -H "X-DreamFactory-API-Key: $KB")" "_preview is exactly ?model=semantics (restricted role)"
-for a in $AA $AB $AC; do api -X DELETE "$B/api/v2/system/app/$a" >/dev/null; done
-for r in $RA $RB $RC; do api -X DELETE "$B/api/v2/system/role/$r" >/dev/null; done
+for a in $AA $AB $AC $AD; do api -X DELETE "$B/api/v2/system/app/$a" >/dev/null; done
+for r in $RA $RB $RC $RD; do api -X DELETE "$B/api/v2/system/role/$r" >/dev/null; done
 for id in $SCOPED; do api -X DELETE "$B/api/v2/system/semantic/db/$id" >/dev/null; done
 
 echo "== edit returns to draft"
@@ -206,6 +280,9 @@ api -X POST "$B/api/v2/system/semantic/db/$NOTE_ID/approve" >/dev/null
 M=$(model "${A[@]}")
 chk 'any(w.startswith("itest zero totals (orders.total_amount): Orders with total_amount = 0") for w in J["semantics"]["warnings"]) and list(J["semantics"])[:2]==["guidance","warnings"]' "approved note is a warning ahead of the glossary" "$M"
 chk '[g for g in J["semantics"]["glossary"] if g["term"]=="itest shipped order"][0]["value"]=="shipped"' "glossary mapping is inlined (table/field/value)" "$M"
+R=$(api -X PATCH "$B/api/v2/system/semantic/db/$NOTE_ID" -d '{"name":"orders with total_amount = 0 are test rows…"}'); api -X POST "$B/api/v2/system/semantic/db/$NOTE_ID/approve" >/dev/null
+chk '"orders.total_amount: Orders with total_amount = 0 are test rows; exclude them from revenue." in J["semantics"]["warnings"]' "a name that repeats the text is not sent twice" "$(model "${A[@]}")"
+api -X PATCH "$B/api/v2/system/semantic/db/$NOTE_ID" -d '{"name":"itest zero totals"}' >/dev/null; api -X POST "$B/api/v2/system/semantic/db/$NOTE_ID/approve" >/dev/null
 c=$(code -X POST "$B/api/v2/system/semantic/db" -d '{"kind":"note","name":"itest bad note","definition":{"text":"x","applies_to":[{"table":"nope"}]}}')
 [ "$c" = 400 ] && grep -q "table nope does not exist" /tmp/si_body && ok "note on a missing table rejected (400)" || bad "note on a missing table rejected" "$c $(cat /tmp/si_body)"
 

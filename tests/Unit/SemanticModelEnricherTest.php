@@ -2,6 +2,8 @@
 
 namespace DreamFactory\Core\Semantic\Tests\Unit;
 
+use DreamFactory\Core\Database\Schema\RelationSchema;
+use DreamFactory\Core\Database\Schema\TableSchema;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
 use PHPUnit\Framework\TestCase;
 
@@ -44,7 +46,7 @@ class SemanticModelEnricherTest extends TestCase
         $s = $m['semantics'];
 
         $this->assertSame(['term' => 'cancelled order', 'meaning' => 'Cancelled before shipping', 'table' => 'orders', 'field' => 'status', 'value' => 3], $s['glossary'][0], 'mapping is inlined, nulls dropped');
-        $this->assertSame(['3' => 'cancelled order'], $m['tables']['orders']['columns'][1]['value_meanings']);
+        $this->assertSame('{"3":"cancelled order"}', json_encode($m['tables']['orders']['columns'][1]['value_meanings']));
 
         $this->assertSame('aggregate_data', $s['metrics'][0]['run_with']['tool']);
         $this->assertSame(['table_name' => 'orders', 'aggregates' => [['function' => 'SUM', 'field' => 'total']]], $s['metrics'][0]['run_with']['arguments']);
@@ -58,12 +60,63 @@ class SemanticModelEnricherTest extends TestCase
         $this->assertStringNotContainsString('prefixed', $s['guidance'], 'tool style is the daemon\'s business');
     }
 
+    public function testValueMeaningsIsAnObjectAndNullIsAValue(): void
+    {
+        $term = static fn (string $name, mixed $value) => ['kind' => 'term', 'name' => $name, 'description' => null,
+            'definition' => ['meaning' => 'm', 'maps_to' => ['table' => 'orders', 'field' => 'status', 'value' => $value]]];
+        $column = static fn (array $entries) => json_encode(SemanticModelEnricher::apply(self::model(), $entries, 'db', true)['tables']['orders']['columns'][1]['value_meanings']);
+        $this->assertSame('{"0":"received","1":"in review"}', $column([$term('received', 0), $term('in review', 1)]));
+        $this->assertSame('{"null":"undecided"}', $column([$term('undecided', null)]));
+
+        $s = SemanticModelEnricher::apply(self::model(), [$term('undecided', null)], 'db', true)['semantics'];
+        $this->assertSame(['term' => 'undecided', 'meaning' => 'm', 'table' => 'orders', 'field' => 'status', 'value' => null], $s['glossary'][0]);
+    }
+
+    public function testRelatedTablesAreResolvedByApiNames(): void
+    {
+        $orders = new TableSchema(['name' => 'tbl_orders', 'alias' => 'orders']);
+        $orders->addRelation(new RelationSchema(['name' => 'tbl_customers_by_customer_id', 'alias' => 'customer', 'type' => RelationSchema::BELONGS_TO, 'field' => ['customer_id'], 'ref_table' => 'tbl_customers', 'ref_field' => ['id']]));
+        $service = new class(['tbl_orders' => $orders, 'tbl_customers' => new TableSchema(['name' => 'tbl_customers', 'alias' => 'customers'])]) {
+            public function __construct(private array $tables)
+            {
+            }
+
+            public function getTableNames(): array
+            {
+                return $this->tables;
+            }
+
+            public function getTableSchema(string $name): ?TableSchema
+            {
+                return $this->tables[$name] ?? null;
+            }
+        };
+        $resolve = SemanticModelEnricher::relatedResolver($service);
+        $this->assertSame(['customers'], $resolve('orders', 'customer'));
+        $this->assertSame(['customers'], $resolve('orders', '*'));
+        $this->assertSame(['tbl_customers_by_customer_id'], $resolve('orders', 'tbl_customers_by_customer_id'), 'the database name reaches nothing');
+    }
+
     public function testNotesBecomeWarningsAheadOfMetricsAndInfoNotesTrail(): void
     {
         $s = SemanticModelEnricher::apply(self::model(), self::entries(), 'db', true)['semantics'];
         $this->assertSame(['test orders (orders.total): Rows with total = 0 are test orders; exclude them from revenue.'], $s['warnings']);
         $this->assertSame(['currency: All amounts are USD.'], $s['notes']);
         $this->assertSame(['guidance', 'warnings', 'glossary', 'metrics', 'verified_queries', 'notes', 'other_tables', 'omitted'], array_keys($s));
+    }
+
+    public function testANameThatOnlyRepeatsTheTextIsNotSentTwice(): void
+    {
+        $lines = static fn (string $name, string $text, array $tables = ['orders']) => SemanticModelEnricher::apply(self::model(), [['kind' => 'note', 'name' => $name, 'description' => null,
+            'definition' => ['text' => $text, 'severity' => 'warning', 'applies_to' => array_map(static fn ($t) => ['table' => $t], $tables)]]], 'db', true)['semantics']['warnings'];
+        $text = "total is in basis points. Divide by 100\nto get percent.";
+        foreach (['total is in basis points', 'Total is in basis points.', 'total is in basis poi…', 'total is in basis ...', 'total is in basis points. Divide by 100 to get'] as $name) {
+            $this->assertSame(["orders: $text"], $lines($name, $text), $name);
+        }
+        $this->assertSame(["orders, invoices: $text"], $lines('total is in basis points', $text, ['orders', 'invoices']));
+        $this->assertSame([$text], $lines('total is in basis points', $text, []));
+        $this->assertSame(["basis points (orders): $text"], $lines('basis points', $text), 'a name of its own stays');
+        $this->assertSame(["… (orders): $text"], $lines('…', $text));
     }
 
     public function testTablesWithoutDefinitionsAreListedSoTheAgentLooksThemUp(): void
