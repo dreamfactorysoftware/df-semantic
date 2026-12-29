@@ -3,6 +3,7 @@
 namespace DreamFactory\Core\Semantic;
 
 use DreamFactory\Core\Enums\DbSimpleTypes;
+use DreamFactory\Core\Enums\ServiceRequestorTypes;
 use DreamFactory\Core\Enums\Verbs;
 use DreamFactory\Core\Facades\ServiceManager;
 use DreamFactory\Core\Semantic\Enricher\SemanticModelEnricher;
@@ -216,7 +217,8 @@ final class DryRun
         if ($issues !== []) {
             return $issues;
         }
-        $filtersOf = static fn (string $table) => Session::getServiceFilters(Verbs::GET, $service, '_table/' . $table);
+        // the last argument: only ask whether there are filters
+        $filtersOf = static fn (string $table) => Session::getServiceFilters(Verbs::GET, $service, '_table/' . $table, ServiceRequestorTypes::API, false);
         foreach (self::requests($kind, $def, self::computesAggregates($svc)) as $r) {
             $status = 200;
             $message = '';
