@@ -60,6 +60,36 @@ class SemanticModelEnricherTest extends TestCase
         $this->assertStringNotContainsString('prefixed', $s['guidance'], 'tool style is the daemon\'s business');
     }
 
+    public function testATermForAColumnIsItsMeaning(): void
+    {
+        $term = static fn (string $name, array $definition) => ['kind' => 'term', 'name' => $name, 'description' => null, 'definition' => $definition];
+        $status = ['table' => 'orders', 'field' => 'status'];
+        $columns = static fn (array ...$entries) => SemanticModelEnricher::apply(self::model(), $entries, 'db', true)['tables']['orders']['columns'];
+
+        $column = $columns($term('order state', ['meaning' => 'Where the order is', 'maps_to' => $status]))[1];
+        $this->assertSame('order state: Where the order is', $column['meaning']);
+        $this->assertArrayNotHasKey('value_meanings', $column);
+
+        $both = $columns($term('order state', ['meaning' => 'Where it is', 'maps_to' => $status]), $term('phase', ['maps_to' => $status]))[1];
+        $this->assertSame('order state: Where it is; phase', $both['meaning']);
+
+        // A filter or a value says something about some rows, not about the column.
+        $some = $columns($term('open', ['meaning' => 'm', 'maps_to' => $status + ['filter' => 'status < 3']]))[1];
+        $this->assertArrayNotHasKey('meaning', $some);
+    }
+
+    public function testEntriesAreTakenAsApprovedOnlyForThePreview(): void
+    {
+        $ids = new \ReflectionProperty(SemanticModelEnricher::class, 'asApproved');
+        $this->assertSame([12, 15], SemanticModelEnricher::withApproved([12, '15', 12], static fn () => $ids->getValue()));
+        $this->assertSame([], $ids->getValue());
+        try {
+            SemanticModelEnricher::withApproved([1], static fn () => throw new \RuntimeException('x'));
+        } catch (\RuntimeException) {
+        }
+        $this->assertSame([], $ids->getValue());
+    }
+
     public function testValueMeaningsIsAnObjectAndNullIsAValue(): void
     {
         $term = static fn (string $name, mixed $value) => ['kind' => 'term', 'name' => $name, 'description' => null,
