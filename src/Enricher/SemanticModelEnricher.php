@@ -13,7 +13,7 @@ use DreamFactory\Core\Services\BaseRestService;
 /**
  * Adds a service's APPROVED catalog entries to its condensed data model (the
  * model MCP get_data_model serves), under `semantics`, and annotates columns
- * with the meaning of mapped values.
+ * with the meaning of the column and of mapped values.
  *
  * The block is what an agent reads, so it is kept flat and short: one object
  * per glossary term with the mapping inlined, warnings as plain sentences
@@ -43,6 +43,26 @@ class SemanticModelEnricher implements DataModelEnricherInterface
     /** Uncovered table names listed in the block before the list is cut with a count. */
     public const OTHER_TABLES_MAX = 60;
 
+    /** @var int[] entries read as if approved, see withApproved() */
+    private static array $asApproved = [];
+
+    /**
+     * Runs $fn with these entries taken as approved, for a preview of what
+     * approving them would change. Nothing is stored.
+     *
+     * @param int[] $ids
+     */
+    public static function withApproved(array $ids, callable $fn): mixed
+    {
+        $before = self::$asApproved;
+        self::$asApproved = array_values(array_unique(array_map('intval', $ids)));
+        try {
+            return $fn();
+        } finally {
+            self::$asApproved = $before;
+        }
+    }
+
     /** df-core runs enrichers by priority, lowest first; after shaping ones such as contracts (-100). */
     public function priority(): int
     {
@@ -52,7 +72,8 @@ class SemanticModelEnricher implements DataModelEnricherInterface
     public function enrich(array $model, BaseRestService $service): array
     {
         $entries = SemanticEntry::where('service_id', $service->getServiceId())
-            ->where('status', 'approved')
+            ->where(static fn ($q) => $q->where('status', 'approved')
+                ->when(self::$asApproved !== [], static fn ($q) => $q->orWhereIn('id', self::$asApproved)))
             ->orderBy('kind')->orderBy('name')
             ->get()
             ->map(static fn (SemanticEntry $e) => [
@@ -167,6 +188,9 @@ class SemanticModelEnricher implements DataModelEnricherInterface
                 $map = is_array($def['maps_to'] ?? null) ? $def['maps_to'] : [];
                 if (isset($map['field']) && array_key_exists('value', $map)) {
                     $model['tables'] = self::annotateValue($model['tables'], $map['table'], $map['field'], $map['value'], (string) $e['name']);
+                } elseif (isset($map['field']) && empty($map['filter'])) {
+                    $meaning = is_string($def['meaning'] ?? null) && $def['meaning'] !== '' ? ": {$def['meaning']}" : '';
+                    $model['tables'] = self::annotateColumn($model['tables'], $map['table'], $map['field'], $e['name'] . $meaning);
                 }
             }
         }
@@ -315,6 +339,18 @@ class SemanticModelEnricher implements DataModelEnricherInterface
     private static function compact(array $a): array
     {
         return array_filter($a, static fn ($v) => $v !== null);
+    }
+
+    /** @param array<string, array<string, mixed>> $tables */
+    private static function annotateColumn(array $tables, string $table, string $field, string $meaning): array
+    {
+        foreach ($tables[$table]['columns'] ?? [] as $i => $col) {
+            if (($col['name'] ?? null) === $field) {
+                $tables[$table]['columns'][$i]['meaning'] = isset($col['meaning']) ? "{$col['meaning']}; $meaning" : $meaning;
+            }
+        }
+
+        return $tables;
     }
 
     /** @param array<string, array<string, mixed>> $tables */

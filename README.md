@@ -131,7 +131,8 @@ inlined as `table`/`field`/`value`/`filter`), `metrics[]` and `verified_queries[
 `tool`, `service`, `arguments`), `notes[]`, `other_tables[]` (tables the catalog says nothing about, so the agent
 looks them up instead of assuming the data is absent), and an `omitted` count. Null keys are dropped, except a term's `value`: null there means the term explains a missing value. An
 empty string cannot be mapped, because DreamFactory reads one in a request as null. In the enriched model each
-mapped column also carries `value_meanings`, an object of stored value to term (a null value is keyed `"null"`). The MCP daemon
+mapped column also carries `value_meanings`, an object of stored value to term (a null value is keyed `"null"`), and a column that
+a term explains as a whole carries `meaning`. The MCP daemon
 rewrites `run_with` for the endpoint's tool style (prefixed or merged), so the block itself says nothing about tool names.
 
 ### Export and import
